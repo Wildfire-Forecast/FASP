@@ -1,2 +1,1 @@
-from .builder import WorldBuilder
-
+"""What stands where in the simulated world."""

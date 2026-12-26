@@ -102,7 +102,7 @@ Implemented components include:
 - Stereo vision research  
 - Dataset preparation  
 
-Simulation is performed using **PyBullet** to replicate aerial observation scenarios.
+Simulation runs in **Unreal Engine 5.8** with the Cosys-AirSim plugin. See [unreal_project/README.md](unreal_project/README.md) for setup.
 
 ---
 
@@ -114,7 +114,7 @@ Main tools used in this project:
 - OpenCV  
 - PyTorch  
 - YOLO  
-- PyBullet  
+- Unreal Engine, Cosys-AirSim  
 - NumPy  
 - Matplotlib  
 

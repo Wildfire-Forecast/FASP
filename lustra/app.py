@@ -8,24 +8,25 @@ from collections import deque
 
 import cv2
 import numpy as np
-import pybullet as p
-import pybullet_data
 
 from .accuracy.ground_truth import FIRE_SPAWN_SPECS
 from .config import get_project_paths
 from .prediction import PredictionEngine, SpreadObserver
+from .prediction.weather import WeatherSnapshot
+from .sim import StereoCameraConfig, UnrealSim
 from .visualization import draw_topdown_map
-from .vision.camera import get_camera_image, get_parallel_stereo_views
+from .vision.camera import get_parallel_stereo_views
 from .vision.fire_tracker import FireTracker
 from .vision.geometry import camera_ray_to_world, get_camera_basis, intersect_ray_with_ground, pixel_to_camera_ray
 from .vision.stereo import StereoProcessor
-from .world import WorldBuilder
+from .world.fires import SpreadingFires, StaticFires, Wind
 
 os.environ["KMP_WARNINGS"] = "0"
 
 
 class LustraApp:
-    def __init__(self, verbose=False, drone_height_m=18.0, origin_lat=38.3700, origin_lon=27.2050):
+    def __init__(self, verbose=False, drone_height_m=18.0, origin_lat=38.3700, origin_lon=27.2050,
+                 sim_host="127.0.0.1", seed=0, spreading=True, wind_speed_ms=4.0, wind_from_deg=270.0):
         print("[startup] Initializing Lustra app...", flush=True)
         self.verbose = bool(verbose)
         self.drone_height_m = float(drone_height_m)
@@ -45,17 +46,20 @@ class LustraApp:
         self.saved_ground_points = []
 
 
-        self.render_width, self.render_height = 640, 640
-        self.fov = 60
-        #camera render dist -----------------v
-        self.near_val, self.far_val = 0.1, 400.0
+        self.camera = StereoCameraConfig()
+        self.render_width, self.render_height = self.camera.width, self.camera.height
+        self.sim = UnrealSim(self.camera, host=sim_host)
+        wind = Wind(float(wind_speed_ms), float(wind_from_deg))
+        self.fires = SpreadingFires(FIRE_SPAWN_SPECS, wind, seed) if spreading else StaticFires(FIRE_SPAWN_SPECS, seed)
+        self._fires_lit_at = None
+        self._last_flame_update = 0.0
 
         self.cam_up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
         self.cam_target = np.array([8.0, 8.0, 0.0], dtype=np.float32)
         self.base_eye_pos = np.array([20.0, 20.0, self.drone_height_m], dtype=np.float32)
-        self.baseline_m = 0.30
+        self.baseline_m = self.camera.baseline_m
 
-        fov_rad = np.deg2rad(self.fov)
+        fov_rad = np.deg2rad(self.camera.fov_deg)
         self.fy = (self.render_height / 2.0) / np.tan(fov_rad / 2.0)
         self.fx = self.fy * (self.render_width / self.render_height)
 
@@ -80,7 +84,6 @@ class LustraApp:
         self.img_counter = self._next_image_counter()
         self.frame_i = 0
         self.show_stereo = True
-        self.fire_body_id = None
         self.clicked_abs_errors_m = deque(maxlen=5000)
         self.clicked_rel_errors_pct = deque(maxlen=5000)
         self.depth_compare_csv = os.path.join(self.paths.captured_images_dir, "clicked_depth_comparisons.csv")
@@ -89,13 +92,11 @@ class LustraApp:
         self.detection_accuracy_csv = os.path.join(self.paths.captured_images_dir, "detection_accuracy_log.csv")
         self.detection_visibility_px_threshold = 25
         self.tracking_accuracy_csv = os.path.join(self.paths.captured_images_dir, "tracking_accuracy_log.csv")
+        self.true_outlines_jsonl = os.path.join(self.paths.captured_images_dir, "true_fire_outlines.jsonl")
         self.current_left_eye = self.base_eye_pos.copy()
         self.current_left_target = self.cam_target.copy()
         self.current_left_depth_m = None
-        self.current_left_seg_mask = None
-        self._default_move_key = None
-        self._default_move_ttl_s = 0.18
-        self._default_move_last_seen = 0.0
+        self.current_left_fire_ids = None
         self.controls_panel = self.make_controls_panel()
         # Defaults to Dokuz Eylül University Tınaztepe campus
         # (Buca/İzmir). Override per launch via --origin-lat / --origin-lon.
@@ -149,7 +150,20 @@ class LustraApp:
         except FileNotFoundError:
             pass
 
-        self.prediction_engine = PredictionEngine.with_maps(os.path.join(self.paths.root_dir, "maps"))
+        # The forecast has to see the wind that drives the simulated fires.
+        # Live weather at the map origin has nothing to do with them.
+        self.prediction_engine = PredictionEngine.with_maps(
+            os.path.join(self.paths.root_dir, "maps"),
+            weather_override=WeatherSnapshot(
+                latitude=self.map_origin_lat,
+                longitude=self.map_origin_lon,
+                timestamp_iso="",
+                temperature_c=30.0,
+                relative_humidity_pct=25.0,
+                wind_speed_10m_ms=wind.speed_10m_ms,
+                wind_direction_10m_deg=wind.from_deg,
+            ) if spreading else None
+        )
         self.spread_observer = SpreadObserver()
         self.prediction_horizons_min = (15.0, 30.0, 60.0)
         self._prediction_interval_s = 15.0
@@ -224,56 +238,39 @@ class LustraApp:
         self._detector_thread.start()
 
     def setup_simulation(self):
-        print("[startup] Connecting to PyBullet GUI...", flush=True)
-        p.connect(p.GUI, options="--disable-example-browser")
-        p.setInternalSimFlags(0)
-        p.configureDebugVisualizer(p.COV_ENABLE_GUI, 0)
-        p.configureDebugVisualizer(p.COV_ENABLE_SEGMENTATION_MARK_PREVIEW, 0)
-        p.configureDebugVisualizer(p.COV_ENABLE_DEPTH_BUFFER_PREVIEW, 0)
-        p.configureDebugVisualizer(p.COV_ENABLE_RGB_BUFFER_PREVIEW, 0)
-        p.configureDebugVisualizer(p.COV_ENABLE_SHADOWS, 1)
+        print("[startup] Connecting to Unreal...", flush=True)
+        self.sim.connect()
+        print("[startup] Lighting fires...", flush=True)
+        self.fire_ground_truth = [{"name": name, "fire_id": self.sim.add_flames(i, [])}
+                                  for i, name in enumerate(self.fires.names)]
+        self._fires_lit_at = time.time()
+        self.update_fires(self._fires_lit_at)
 
-        p.setGravity(0, 0, -9.8)
-        pybullet_data.getDataPath()
-        p.setAdditionalSearchPath(self.paths.assets_dir)
-
-        print("[startup] Building world (this can take a bit)...", flush=True)
-        wb = WorldBuilder(self.paths.assets_dir)
-        wb.setup_base_world()
-        #map size (only change this ----------------v)
-        wb.build_biome_world(tile_size=4, grid_range=25)
-        ## fire spawner
-        p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 0) ##better performance
-        for spec in FIRE_SPAWN_SPECS:
-            body_ids = wb.spawn_fire(
-                center_pos=list(spec.center_pos),
-                grid_size=spec.grid_size,
-                max_radius=spec.max_radius,
-                max_scale=spec.max_scale,
-            )
-            self.fire_body_id = body_ids
-            self.fire_ground_truth.append(
-                {
-                    "name": spec.name,
-                    "center_xy": spec.center_xy,
-                    "radius_m": spec.radius_m,
-                    "body_ids": set(body_ids or []),
-                }
-            )
-        p.configureDebugVisualizer(p.COV_ENABLE_RENDERING, 1)
-
-        p.resetDebugVisualizerCamera(
-            cameraDistance=40,
-            cameraYaw=45,
-            cameraPitch=-35,
-            cameraTargetPosition=self.cam_target.tolist(),
-        )
+    def update_fires(self, timestamp_s):
+        """Let the simulated fires grow, about once a second, and log their true outlines."""
+        if timestamp_s - self._last_flame_update < 1.0:
+            return
+        self._last_flame_update = timestamp_s
+        elapsed_s = timestamp_s - self._fires_lit_at
+        for i, flames in enumerate(self.fires.new_flames(elapsed_s)):
+            if flames:
+                self.sim.add_flames(i, flames)
+        with open(self.true_outlines_jsonl, "a", encoding="utf-8") as f:
+            for gt, truth in zip(self.fire_ground_truth, self.fires.truth(elapsed_s)):
+                gt["center_xy"], gt["radius_m"] = truth.center_xy, truth.radius_m
+                f.write(json.dumps({
+                    "timestamp_unix": timestamp_s,
+                    "fires_lit_at_unix": self._fires_lit_at,
+                    "name": truth.name,
+                    "area_m2": truth.area_m2,
+                    "outlines_xy": truth.outlines,
+                }) + "\n")
 
     def print_controls(self):
         print("Intrinsics:", "fx=", self.fx, "fy=", self.fy, "cx=", self.cx, "cy=", self.cy)
         print("Mode:", "VERBOSE (-v)" if self.verbose else "DEFAULT")
         print(f"Drone height (m): {self.drone_height_m:.2f}")
-        print("------ Drone Controls -----")
+        print("------ Drone Controls (click the Lustra window first) -----")
         print("Press 'w' to move forwards.")
         print("Press 'x' to move backwards.")
         print("Press 'a' to move left.")
@@ -287,6 +284,7 @@ class LustraApp:
         print("Press 'c' to save current clicked ground point.")
         print(f"Clicked-point depth comparisons are logged to: {self.depth_compare_csv}")
         print(f"Detection accuracy (vs sim ground truth) is logged to: {self.detection_accuracy_csv}")
+        print(f"True fire outlines over time are logged to: {self.true_outlines_jsonl}")
         print(f"Tracking accuracy (vs sim ground truth) is logged to: {self.tracking_accuracy_csv}")
 
     def _init_depth_compare_csv(self):
@@ -365,7 +363,7 @@ class LustraApp:
         return float(depth_z / ray_cam[2])
 
     def get_true_range_at_pixel(self, px, py):
-        if self.current_left_depth_m is None or self.current_left_seg_mask is None:
+        if self.current_left_depth_m is None or self.current_left_fire_ids is None:
             return np.nan, None, -1
         if px < 0 or py < 0 or px >= self.width or py >= self.height:
             return np.nan, None, -1
@@ -382,12 +380,7 @@ class LustraApp:
         ray_world = camera_ray_to_world(ray_cam, self.current_left_eye, self.current_left_target, self.cam_up)
         hit_pos = self.current_left_eye + ray_world * true_range_m
 
-        seg_val = int(self.current_left_seg_mask[py, px])
-        if seg_val < 0:
-            hit_body_id = -1
-        else:
-            hit_body_id = seg_val & ((1 << 24) - 1)
-        return true_range_m, hit_pos, hit_body_id
+        return true_range_m, hit_pos, int(self.current_left_fire_ids[py, px])
 
     def build_clicked_comparison(self, pred_range_m, eye_pos, frame_i, px, py):
         if not np.isfinite(pred_range_m):
@@ -445,24 +438,20 @@ class LustraApp:
             return np.nan
         return float(np.percentile(np.array(self.clicked_abs_errors_m, dtype=np.float32), percentile))
 
-    def log_detection_accuracy(self, detections, seg_mask, frame_i):
+    def log_detection_accuracy(self, detections, fire_ids, frame_i):
         """Compare YOLO's fire calls this frame against sim ground truth.
 
-        A ground-truth fire counts as "visible" when its known PyBullet body
-        ids actually show up in the segmentation buffer (so occluded fires
-        correctly don't count) with at least detection_visibility_px_threshold
-        pixels -- avoids counting a stray edge pixel as visible.
+        A ground-truth fire counts as "visible" when its id shows
+        up in the segmentation image (so occluded fires correctly don't
+        count) with at least detection_visibility_px_threshold pixels --
+        avoids counting a stray edge pixel as visible.
         """
-        if seg_mask is None or not self.fire_ground_truth:
+        if not self.fire_ground_truth:
             return
-        valid = seg_mask >= 0
-        body_ids_present = seg_mask[valid] & ((1 << 24) - 1)
 
         visible_names = []
         for gt in self.fire_ground_truth:
-            if not gt["body_ids"]:
-                continue
-            count = int(np.isin(body_ids_present, list(gt["body_ids"])).sum())
+            count = int((fire_ids == gt["fire_id"]).sum())
             if count >= self.detection_visibility_px_threshold:
                 visible_names.append(gt["name"])
         true_fire_visible = len(visible_names) > 0
@@ -972,62 +961,30 @@ class LustraApp:
                 2,
             )
 
-    def handle_movement(self, keys):
+    def handle_movement(self, key):
         _, right, _ = get_camera_basis(self.base_eye_pos, self.cam_target, self.cam_up)
-        raw_forward = self.cam_target - self.base_eye_pos
-        forward_horizontal = np.array([raw_forward[0], raw_forward[1], 0])
-        if np.linalg.norm(forward_horizontal) > 0:
-            forward_horizontal /= np.linalg.norm(forward_horizontal)
+        forward = self.cam_target - self.base_eye_pos
+        forward = np.array([forward[0], forward[1], 0.0], dtype=np.float32)
+        if np.linalg.norm(forward) > 0:
+            forward /= np.linalg.norm(forward)
 
-        if ord("w") in keys and keys[ord("w")] & p.KEY_IS_DOWN:
-            self.base_eye_pos += forward_horizontal * self.move_speed
-            self.cam_target += forward_horizontal * self.move_speed
-        if ord("x") in keys and keys[ord("x")] & p.KEY_IS_DOWN:
-            self.base_eye_pos -= forward_horizontal * self.move_speed
-            self.cam_target -= forward_horizontal * self.move_speed
-        if ord("a") in keys and keys[ord("a")] & p.KEY_IS_DOWN:
-            self.base_eye_pos -= right * self.move_speed
-            self.cam_target -= right * self.move_speed
-        if ord("d") in keys and keys[ord("d")] & p.KEY_IS_DOWN:
-            self.base_eye_pos += right * self.move_speed
-            self.cam_target += right * self.move_speed
-        if ord("r") in keys and keys[ord("r")] & p.KEY_IS_DOWN:
-            self.base_eye_pos[2] += self.move_speed
-            self.cam_target[2] += self.move_speed
-        if ord("f") in keys and keys[ord("f")] & p.KEY_IS_DOWN:
-            self.base_eye_pos[2] -= self.move_speed
-            self.cam_target[2] -= self.move_speed
+        directions = {
+            ord("w"): forward,
+            ord("x"): -forward,
+            ord("a"): -right,
+            ord("d"): right,
+            ord("r"): self.cam_up,
+            ord("f"): -self.cam_up,
+        }
+        if key in directions:
+            step = directions[key] * self.move_speed
+            self.base_eye_pos += step
+            self.cam_target += step
         self.drone_height_m = float(self.base_eye_pos[2])
 
-        _, right, _ = get_camera_basis(self.base_eye_pos, self.cam_target, self.cam_up)
-        raw_forward = self.cam_target - self.base_eye_pos
-        forward_horizontal = np.array([raw_forward[0], raw_forward[1], 0])
-        if np.linalg.norm(forward_horizontal) > 0:
-            forward_horizontal /= np.linalg.norm(forward_horizontal)
-
-        if self._default_move_key == ord("w"):
-            self.base_eye_pos += forward_horizontal * self.move_speed
-            self.cam_target += forward_horizontal * self.move_speed
-        elif self._default_move_key == ord("x"):
-            self.base_eye_pos -= forward_horizontal * self.move_speed
-            self.cam_target -= forward_horizontal * self.move_speed
-        elif self._default_move_key == ord("a"):
-            self.base_eye_pos -= right * self.move_speed
-            self.cam_target -= right * self.move_speed
-        elif self._default_move_key == ord("d"):
-            self.base_eye_pos += right * self.move_speed
-            self.cam_target += right * self.move_speed
-        elif self._default_move_key == ord("r"):
-            self.base_eye_pos[2] += self.move_speed
-            self.cam_target[2] += self.move_speed
-        elif self._default_move_key == ord("f"):
-            self.base_eye_pos[2] -= self.move_speed
-            self.cam_target[2] -= self.move_speed
-        self.drone_height_m = float(self.base_eye_pos[2])
-
-    def handle_save(self, keys, debug_left, img_right, depth_vis_u8, disp_vis_u8):
+    def handle_save(self, key, debug_left, img_right, depth_vis_u8, disp_vis_u8):
         active_window = self.left_window_name if self.verbose else self.default_window_name
-        if ord("t") not in keys or not (keys[ord("t")] & p.KEY_WAS_TRIGGERED):
+        if key != ord("t"):
             cv2.setWindowTitle(active_window, active_window)
             return
 
@@ -1057,56 +1014,32 @@ class LustraApp:
         self._start_detector_loading()
 
         while True:
-            key_pressed = cv2.waitKey(1) & 0xFF
-            del key_pressed
-            p.stepSimulation()
-            keys = p.getKeyboardEvents()
+            key = cv2.waitKey(1) & 0xFF
+            self.handle_movement(key)
 
-            self.handle_movement(keys)
-
-            if ord("g") in keys and keys[ord("g")] & p.KEY_WAS_TRIGGERED:
+            if key == ord("g"):
                 self.show_stereo = not self.show_stereo
 
-            left_eye, right_eye, left_target, right_target = get_parallel_stereo_views(
+            self.update_fires(time.time())
+            left_eye, _, left_target, _ = get_parallel_stereo_views(
                 self.base_eye_pos, self.cam_target, self.cam_up, self.baseline_m
             )
             self.current_left_eye = left_eye
             self.current_left_target = left_target
-            img_left_full, left_depth_full, left_seg_full = get_camera_image(
-                left_eye,
-                left_target,
-                self.cam_up,
-                self.fov,
-                self.render_width,
-                self.render_height,
-                self.near_val,
-                self.far_val,
-                return_depth_and_seg=True,
-            )
-            img_right = get_camera_image(
-                right_eye,
-                right_target,
-                self.cam_up,
-                self.fov,
-                self.render_width,
-                self.render_height,
-                self.near_val,
-                self.far_val,
-            )
+            frame = self.sim.capture(self.base_eye_pos, self.cam_target)
+            img_right = frame.right_bgr
 
-            disp_full, depth_m_full, _, disp_vis_u8_full, depth_vis_u8_full = self.stereo_processor.compute_depth_and_visuals(img_left_full, img_right)
+            disp_full, depth_m_full, _, disp_vis_u8_full, depth_vis_u8_full = self.stereo_processor.compute_depth_and_visuals(frame.left_bgr, img_right)
 
             crop = self.num_disp
-            img_left = img_left_full[:, crop:]
-            left_depth_m = left_depth_full[:, crop:]
-            left_seg_mask = left_seg_full[:, crop:]
+            img_left = frame.left_bgr[:, crop:]
             disp = disp_full[:, crop:]
             depth_m = depth_m_full[:, crop:]
             disp_vis_u8 = disp_vis_u8_full[:, crop:]
             depth_vis_u8 = depth_vis_u8_full[:, crop:]
             valid_ratio = float(np.isfinite(depth_m).mean())
-            self.current_left_depth_m = left_depth_m
-            self.current_left_seg_mask = left_seg_mask
+            self.current_left_depth_m = frame.left_depth_m[:, crop:]
+            self.current_left_fire_ids = frame.left_fire_ids[:, crop:]
 
             if self.frame_i % 30 == 0:
                 z_center = self.stereo_processor.patch_median_depth(depth_m, int(self.cx), int(self.cy), half_size=8)
@@ -1133,7 +1066,7 @@ class LustraApp:
 
             if self._detector_ready:
                 detections = self.detector.detect(img_left, self.width, self.height, conf_thres=self.conf_threshold)
-                self.log_detection_accuracy(detections, left_seg_mask, self.frame_i)
+                self.log_detection_accuracy(detections, self.current_left_fire_ids, self.frame_i)
             else:
                 detections = []
                 if self._detector_error is not None and not self._detector_wait_printed:
@@ -1198,7 +1131,7 @@ class LustraApp:
                         else:
                             dry_polygons.append(entry)
 
-            if ord("c") in keys and keys[ord("c")] & p.KEY_WAS_TRIGGERED:
+            if key == ord("c"):
                 if self.clicked_ground_point is not None:
                     self.saved_ground_points.append(
                         {
@@ -1257,12 +1190,10 @@ class LustraApp:
                 self._show_clean_window("Disparity", disp_vis_u8)
                 self._show_clean_window("Depth (0-80m, invalid=white)", depth_vis_u8)
 
-            self.handle_save(keys, debug_left, img_right, depth_vis_u8, disp_vis_u8)
+            self.handle_save(key, debug_left, img_right, depth_vis_u8, disp_vis_u8)
 
-            if ord("q") in keys:
+            if key == ord("q"):
                 break
 
-            time.sleep(1 / 240)
-
-        p.disconnect()
+        self.sim.clear_fires()
         cv2.destroyAllWindows()

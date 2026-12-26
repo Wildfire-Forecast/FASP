@@ -1,8 +1,8 @@
 """Summarize detection_accuracy_log.csv into a precision/recall report.
 
 The CSV is written continuously by LustraApp.log_detection_accuracy() while
-the sim runs: every frame the detector is loaded, it checks (via the
-PyBullet segmentation buffer) which known fire clusters are actually
+the sim runs: every frame the detector is loaded, it checks (via
+Unreal's segmentation image) which known fire clusters are actually
 visible, and compares that to whether YOLO reported a fire, producing a
 TP/FP/FN/TN outcome per frame.
 """

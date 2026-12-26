@@ -18,15 +18,16 @@ from .sim import StereoCameraConfig, UnrealSim
 from .visualization import draw_topdown_map
 from .vision.camera import get_parallel_stereo_views
 from .vision.fire_tracker import FireTracker
-from .vision.geometry import camera_ray_to_world, get_camera_basis, intersect_ray_with_ground, pixel_to_camera_ray
+from .vision.geometry import camera_ray_to_world, get_camera_basis, pixel_to_camera_ray
 from .vision.stereo import StereoProcessor
-from .world.fires import SpreadingFires, StaticFires, Wind
+from .world.fires import Fires, Wind
+from .world.terrain import ORIGIN_LAT, ORIGIN_LON, ForecastTerrain, load_izmir
 
 os.environ["KMP_WARNINGS"] = "0"
 
 
 class LustraApp:
-    def __init__(self, verbose=False, drone_height_m=18.0, origin_lat=38.3700, origin_lon=27.2050,
+    def __init__(self, verbose=False, drone_height_m=45.0, origin_lat=ORIGIN_LAT, origin_lon=ORIGIN_LON,
                  sim_host="127.0.0.1", seed=0, spreading=True, wind_speed_ms=4.0, wind_from_deg=270.0,
                  forecast_minutes=(15.0, 30.0, 60.0)):
         print("[startup] Initializing Lustra app...", flush=True)
@@ -50,15 +51,19 @@ class LustraApp:
 
         self.camera = StereoCameraConfig()
         self.render_width, self.render_height = self.camera.width, self.camera.height
-        self.sim = UnrealSim(self.camera, host=sim_host)
         wind = Wind(float(wind_speed_ms), float(wind_from_deg))
-        self.fires = SpreadingFires(FIRE_SPAWN_SPECS, wind, seed) if spreading else StaticFires(FIRE_SPAWN_SPECS, seed)
+        self.sim = UnrealSim(self.camera, wind, host=sim_host)
+        self.terrain = load_izmir()
+        make_fires = Fires.spreading if spreading else Fires.static
+        self.fires = make_fires(FIRE_SPAWN_SPECS, self.terrain, wind, seed)
         self._fires_lit_at = None
         self._last_flame_update = 0.0
 
         self.cam_up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
-        self.cam_target = np.array([8.0, 8.0, 0.0], dtype=np.float32)
-        self.base_eye_pos = np.array([20.0, 20.0, self.drone_height_m], dtype=np.float32)
+        # West of the fires, looking down at the first one.
+        self.cam_target = np.array([15.0, 15.0, self.terrain.height(15.0, 15.0)], dtype=np.float32)
+        self.base_eye_pos = np.array(
+            [-45.0, 5.0, self.terrain.height(-45.0, 5.0) + self.drone_height_m], dtype=np.float32)
         self.baseline_m = self.camera.baseline_m
 
         fov_rad = np.deg2rad(self.camera.fov_deg)
@@ -101,8 +106,8 @@ class LustraApp:
         self.current_left_depth_m = None
         self.current_left_fire_ids = None
         self.controls_panel = self.make_controls_panel()
-        # Defaults to Dokuz Eylül University Tınaztepe campus
-        # (Buca/İzmir). Override per launch via --origin-lat / --origin-lon.
+        # Defaults to where the simulated terrain really is (south of Buca/İzmir).
+        # Override per launch via --origin-lat / --origin-lon.
         self.map_origin_lat = self._init_origin_lat
         self.map_origin_lon = self._init_origin_lon
         # Tighter merge defaults: a 6 m centroid threshold + a 2-cell merge
@@ -165,7 +170,10 @@ class LustraApp:
                 relative_humidity_pct=25.0,
                 wind_speed_10m_ms=wind.speed_10m_ms,
                 wind_direction_10m_deg=wind.from_deg,
-            ) if spreading else None
+            ) if spreading else None,
+            use_terrain=True,
+            terrain_provider=ForecastTerrain(
+                self.terrain, lambda lon, lat: self.fire_tracker.lonlat_converter()((lon, lat))),
         )
         self.spread_observer = SpreadObserver()
         self.prediction_horizons_min = tuple(float(m) for m in forecast_minutes)
@@ -244,7 +252,7 @@ class LustraApp:
         print("[startup] Connecting to Unreal...", flush=True)
         self.sim.connect()
         print("[startup] Lighting fires...", flush=True)
-        self.fire_ground_truth = [{"name": name, "fire_id": self.sim.add_flames(i, [])}
+        self.fire_ground_truth = [{"name": name, "fire_id": i}
                                   for i, name in enumerate(self.fires.names)]
         self._fires_lit_at = time.time()
         self.update_fires(self._fires_lit_at)
@@ -255,9 +263,9 @@ class LustraApp:
             return
         self._last_flame_update = timestamp_s
         elapsed_s = timestamp_s - self._fires_lit_at
-        for i, flames in enumerate(self.fires.new_flames(elapsed_s)):
-            if flames:
-                self.sim.add_flames(i, flames)
+        # Only what the camera could see: depth ends at max_depth_m, but smoke shows from further away.
+        reach_m = self.camera.max_depth_m
+        self.sim.show(self.fires.scene(elapsed_s, self.base_eye_pos[:2], reach_m, 3 * reach_m))
         with open(self.true_outlines_jsonl, "a", encoding="utf-8") as f:
             for gt, truth in zip(self.fire_ground_truth, self.fires.truth(elapsed_s)):
                 gt["center_xy"], gt["radius_m"] = truth.center_xy, truth.radius_m
@@ -272,7 +280,7 @@ class LustraApp:
     def print_controls(self):
         print("Intrinsics:", "fx=", self.fx, "fy=", self.fy, "cx=", self.cx, "cy=", self.cy)
         print("Mode:", "VERBOSE (-v)" if self.verbose else "DEFAULT")
-        print(f"Drone height (m): {self.drone_height_m:.2f}")
+        print(f"Drone height above the ground (m): {self.drone_height_m:.2f}")
         print("------ Drone Controls (click the Lustra window first) -----")
         print("Press 'w' to move forwards.")
         print("Press 'x' to move backwards.")
@@ -661,7 +669,7 @@ class LustraApp:
         corners whose rays hit the ground beyond ``4 × drone_height`` (≈72 m
         at default altitude). That left the polygon technically inside the
         camera's geometric view but well past the detector's reliable range
-        (~40 m), so ``mark_misses`` decayed cells where a fire could easily
+        (~40 m from there), so ``mark_misses`` decayed cells where a fire could easily
         exist but YOLO never had a chance to flag it.
 
         Now each corner is clipped to a ``max_xy`` horizontal cap: corners
@@ -678,16 +686,16 @@ class LustraApp:
         ]
         eye_pos = self.current_left_eye
         target_pos = self.current_left_target
-        # Matches the bbox-derived ranges seen in real fire detections
-        # (~40 m at default 18 m altitude); the 45 m absolute cap prevents
+        # Matches the ranges seen in fire detections: ~40 m from 18 m up in the
+        # PyBullet scene, ~150 m from high up in Unreal. The absolute cap keeps
         # high-altitude flights from re-expanding the over-decay zone.
-        max_xy = min(2.5 * max(float(self.drone_height_m), 1.0), 45.0)
+        max_xy = min(2.5 * max(float(self.drone_height_m), 1.0), 150.0)
         pts: list = []
         natural = 0
         for (u, v) in corners_img:
             ray_cam = pixel_to_camera_ray(u, v, self.fx, self.fy, self.cx, self.cy)
             ray_world = camera_ray_to_world(ray_cam, eye_pos, target_pos, self.cam_up)
-            gnd = intersect_ray_with_ground(eye_pos, ray_world, ground_z=0.0)
+            gnd = self.terrain.intersect_ray(eye_pos, ray_world)
             if gnd is not None:
                 dx = float(gnd[0] - eye_pos[0])
                 dy = float(gnd[1] - eye_pos[1])
@@ -754,7 +762,7 @@ class LustraApp:
         for (u, v) in corners_img:
             ray_cam = pixel_to_camera_ray(u, v, self.fx, self.fy, self.cx, self.cy)
             ray_world = camera_ray_to_world(ray_cam, eye_pos, target_pos, self.cam_up)
-            ground_pt = intersect_ray_with_ground(eye_pos, ray_world, ground_z=0.0)
+            ground_pt = self.terrain.intersect_ray(eye_pos, ray_world)
             ground_pts.append(ground_pt)
         return ground_pts
 
@@ -931,7 +939,7 @@ class LustraApp:
 
             ray_cam = pixel_to_camera_ray(px, py, self.fx, self.fy, self.cx, self.cy)
             ray_world = camera_ray_to_world(ray_cam, self.current_left_eye, self.current_left_target, self.cam_up)
-            ground_pt = intersect_ray_with_ground(self.current_left_eye, ray_world, ground_z=0.0)
+            ground_pt = self.terrain.intersect_ray(self.current_left_eye, ray_world)
             self.clicked_ground_point = ground_pt
 
             if self.clicked_ground_point is not None:
@@ -984,9 +992,14 @@ class LustraApp:
         }
         if key in directions:
             step = directions[key] * self.move_speed
+            ground_before = self.terrain.height(*self.base_eye_pos[:2])
             self.base_eye_pos += step
             self.cam_target += step
-        self.drone_height_m = float(self.base_eye_pos[2])
+            # Keep the height above the ground when flying over hills.
+            climb = self.terrain.height(*self.base_eye_pos[:2]) - ground_before
+            self.base_eye_pos[2] += climb
+            self.cam_target[2] += climb
+        self.drone_height_m = float(self.base_eye_pos[2] - self.terrain.height(*self.base_eye_pos[:2]))
 
     def handle_save(self, key, debug_left, img_right, depth_vis_u8, disp_vis_u8):
         active_window = self.left_window_name if self.verbose else self.default_window_name
@@ -1168,7 +1181,8 @@ class LustraApp:
                 clicked_ground_point=self.clicked_ground_point,
                 yolo_ground_polygons=yolo_ground_polygons,
                 map_size_px=800,
-                world_half_extent=80.0,
+                world_half_extent=120.0,
+                center_xy=(float(self.base_eye_pos[0]), float(self.base_eye_pos[1])),
             )
 
             footprint_xy, footprint_reliability = self.compute_camera_footprint()

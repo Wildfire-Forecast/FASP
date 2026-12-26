@@ -5,26 +5,27 @@ if __name__ == "__main__":
     print("[boot] Entering main.py...", flush=True)
     print("[boot] Importing LustraApp...", flush=True)
     from lustra.app import LustraApp
+    from lustra.world.terrain import ORIGIN_LAT, ORIGIN_LON
 
     parser = argparse.ArgumentParser(description="Run Lustra app")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose mode and show all windows")
     parser.add_argument(
         "--drone-height-m",
         type=float,
-        default=18.0,
-        help="Initial drone height in meters",
+        default=45.0,
+        help="Initial drone height above the ground, in meters. The trees are up to 24 m high.",
     )
     parser.add_argument(
         "--origin-lat",
         type=float,
-        default=38.3700,
-        help="Real-world latitude that the simulator origin maps to (default: DEÜ Tınaztepe, Buca/İzmir).",
+        default=ORIGIN_LAT,
+        help="Real-world latitude of the simulator's origin (default: where the map really is, south of Buca/İzmir).",
     )
     parser.add_argument(
         "--origin-lon",
         type=float,
-        default=27.2050,
-        help="Real-world longitude that the simulator origin maps to (default: DEÜ Tınaztepe, Buca/İzmir).",
+        default=ORIGIN_LON,
+        help="Real-world longitude of the simulator's origin (default: where the map really is, south of Buca/İzmir).",
     )
     parser.add_argument("--sim-host", default="127.0.0.1", help="Address of the computer running the Unreal level.")
     parser.add_argument("--seed", type=int, default=0, help="Seed for the fires.")

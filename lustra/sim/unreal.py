@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass
-from typing import Dict, Sequence
+from typing import Dict, Tuple
 
 import cosysairsim as airsim
 import msgpackrpc.error
 import numpy as np
 
 from ..vision.camera import get_parallel_stereo_views
-from ..world.layout import FLAME_ASSET, Flame
+from ..world.fires import BurningScene, FlameBlock, Wind
 from .config import LEFT_CAMERA, RIGHT_CAMERA, VEHICLE_NAME, StereoCameraConfig
+from .fire_mask import fire_ids
 from .frames import enu_to_ned, look_at_quaternion, yaw_quaternion
 
-# The plugin numbers the level's own objects from 0 upwards and doesn't check
-# for clashes, so fires get IDs far above any realistic object count.
-FIRST_FIRE_SEGMENTATION_ID = 2_000_000
 SPAWN_PREFIX = "LustraFire"
+# The smoke model leans the right way for this wind, and is stretched for others.
+SMOKE_MODEL_WIND_MS = 4.0
 GROUND_PROBE_HEIGHT_M = 60.0
 CAMERA_POSITION_TOLERANCE_M = 0.05
 
@@ -32,20 +34,22 @@ class StereoFrame:
     right_bgr: np.ndarray
     # Distance along the optical axis, inf where there is no surface in range.
     left_depth_m: np.ndarray
-    # Fire id (see UnrealSim.add_flames) per pixel, -1 where there is no fire.
+    # Index of the fire per pixel, -1 where there is none (see lustra.sim.fire_mask).
     left_fire_ids: np.ndarray
 
 
 class UnrealSim:
-    def __init__(self, camera: StereoCameraConfig, host: str = "127.0.0.1", port: int = 41451):
+    def __init__(self, camera: StereoCameraConfig, wind: Wind = Wind(4.0, 270.0), host: str = "127.0.0.1", port: int = 41451):
         self.camera = camera
         self.host = host
         self.port = port
         self.client = None
         self.ground_down_m = 0.0
-        self._color_map = airsim.VehicleClient.simGetSegmentationColorMap()
-        self._fire_colors: Dict[int, int] = {}
-        self._flames_spawned = 0
+        self.wind_speed_ms = float(wind.speed_10m_ms)
+        self.wind_toward_rad = wind.toward_rad
+        # (kind, cell) -> Unreal's name, for everything lustra has put in the level
+        self._spawned: Dict[Tuple[str, Tuple[int, int]], str] = {}
+        self._flames: Dict[Tuple[int, int], FlameBlock] = {}
 
     def connect(self) -> None:
         # The timeout covers one call; the first capture compiles shaders.
@@ -74,40 +78,65 @@ class UnrealSim:
             raise SimulatorError("No ground found below the level's Player Start.")
         return below - GROUND_PROBE_HEIGHT_M
 
-    def add_flames(self, fire_index: int, flames: Sequence[Flame]) -> int:
-        """Add flames to a fire, starting it if it's new, and return its segmentation id."""
-        # The trailing separator keeps fire 1's pattern from matching fire 10.
-        prefix = f"{SPAWN_PREFIX}_{fire_index}_"
-        for flame in flames:
-            name = self.client.simSpawnObject(
-                f"{prefix}{self._flames_spawned}",
-                FLAME_ASSET,
-                airsim.Pose(
-                    airsim.Vector3r(*enu_to_ned(flame.position, self.ground_down_m)),
-                    airsim.Quaternionr(*yaw_quaternion(flame.yaw_rad)),
-                ),
-                airsim.Vector3r(flame.scale, flame.scale, flame.scale),
+    def show(self, scene: BurningScene, time_limit_s: float = 0.5) -> None:
+        """Make the level's flames, smoke and burnt ground match the scene.
+
+        Each change is a call to Unreal, so a large change is spread over
+        several calls of this method. Flames come first.
+        """
+        deadline = time.monotonic() + time_limit_s
+        lean = self.wind_speed_ms / SMOKE_MODEL_WIND_MS
+        for (kind, cell), name in list(self._spawned.items()):
+            if cell not in getattr(scene, kind):
+                if time.monotonic() > deadline:
+                    return
+                self.client.simDestroyObject(name)
+                del self._spawned[kind, cell]
+                if kind == "flames":
+                    del self._flames[cell]
+
+        for cell, block in scene.flames.items():
+            if time.monotonic() > deadline:
+                return
+            if ("flames", cell) not in self._spawned:
+                asset = "SM_LustraFlameTall" if block.is_tall else "SM_LustraFlameLow"
+                self._spawn("flames", cell, asset, block.position, block.yaw_rad, (1.0, 1.0, block.height_m))
+                self._flames[cell] = block
+        for kind, asset, yaw_rad, scale in (
+            ("smoke", "SM_LustraSmoke", self.wind_toward_rad, (1.0, lean, 1.0)),
+            ("scorched", "BP_LustraScorch", 0.0, (1.0, 1.0, 1.0)),
+        ):
+            for cell, position in getattr(scene, kind).items():
+                if time.monotonic() > deadline:
+                    return
+                if (kind, cell) not in self._spawned:
+                    self._spawn(kind, cell, asset, position, yaw_rad, scale)
+
+    def _spawn(self, kind: str, cell, asset: str, position, yaw_rad: float, scale) -> None:
+        name = self.client.simSpawnObject(
+            f"{SPAWN_PREFIX}_{kind}_{cell[0]}_{cell[1]}_",
+            asset,
+            airsim.Pose(
+                airsim.Vector3r(*enu_to_ned(position, self.ground_down_m)),
+                airsim.Quaternionr(*yaw_quaternion(yaw_rad)),
+            ),
+            airsim.Vector3r(*scale),
+            False,
+            asset.startswith("BP_"),
+        )
+        if not name:
+            raise SimulatorError(
+                f"Unreal could not spawn '{asset}'. Is it in the project? "
+                "unreal_project/Scripts/build_level.py makes it."
             )
-            if not name:
-                raise SimulatorError(
-                    f"Unreal could not spawn '{FLAME_ASSET}'. Is it in the project? "
-                    "unreal_project/Scripts/build_level.py imports it."
-                )
-            self._flames_spawned += 1
-        fire_id = FIRST_FIRE_SEGMENTATION_ID + fire_index
-        # The plugin names segmentation objects <mesh>_<component>_<object>_<number>.
-        # Spell out the start: the mesh name itself contains "LustraFire_0_".
-        pattern = f"{FLAME_ASSET}_[0-9]+_{prefix}.*"
-        if flames and not self.client.simSetSegmentationObjectID(pattern, fire_id, True):
-            raise SimulatorError(f"Unreal has no segmentation objects matching {pattern}")
-        self._fire_colors[fire_id] = _pack_rgb(self._color_map[fire_id])
-        return fire_id
+        self._spawned[kind, cell] = name
 
     def clear_fires(self) -> None:
         """Remove fires, including those left by an earlier run of the pipeline."""
         for name in self.client.simListSceneObjects(f"{SPAWN_PREFIX}_.*"):
             self.client.simDestroyObject(name)
-        self._fire_colors.clear()
+        self._spawned.clear()
+        self._flames.clear()
 
     def capture(self, eye, target) -> StereoFrame:
         """Move the camera rig to eye (midpoint of the stereo pair) and take one frame."""
@@ -121,37 +150,39 @@ class UnrealSim:
             True,
             VEHICLE_NAME,
         )
-        left, right, depth, segmentation = self.client.simGetImages(
+        left, right, depth = self.client.simGetImages(
             [
                 airsim.ImageRequest(LEFT_CAMERA, airsim.ImageType.Scene, False, False),
                 airsim.ImageRequest(RIGHT_CAMERA, airsim.ImageType.Scene, False, False),
                 airsim.ImageRequest(LEFT_CAMERA, airsim.ImageType.DepthPlanar, True, False),
-                airsim.ImageRequest(LEFT_CAMERA, airsim.ImageType.Segmentation, False, False),
             ],
             VEHICLE_NAME,
         )
-        for response in (left, right, depth, segmentation):
+        for response in (left, right, depth):
             if (response.width, response.height) != (self.camera.width, self.camera.height):
                 raise SimulatorError(
                     f"Unreal returned a {response.width}x{response.height} image, expected "
                     f"{self.camera.width}x{self.camera.height}. Was it started with Lustra's settings.json?"
                 )
-        self._check_camera_positions(eye, target, left, right)
+        looking_down = np.allclose(eye[:2], target[:2])
+        up = np.array([0.0, 1.0, 0.0] if looking_down else [0.0, 0.0, 1.0])
+        left_eye, right_eye, left_target, _ = get_parallel_stereo_views(eye, target, up, self.camera.baseline_m)
+        self._check_camera_positions(left_eye, right_eye, left, right)
 
-        depth_m = airsim.get_pfm_array(depth)
-        depth_m = np.where(depth_m < self.camera.max_depth_m, depth_m, np.inf).astype(np.float32)
+        raw_depth_m = airsim.get_pfm_array(depth)
+        depth_m = np.where(raw_depth_m < self.camera.max_depth_m, raw_depth_m, np.inf).astype(np.float32)
+        focal = self.camera.width / 2.0 / math.tan(math.radians(self.camera.fov_deg) / 2.0)
         return StereoFrame(
             left_bgr=_rgb_image(left)[:, :, ::-1].copy(),
             right_bgr=_rgb_image(right)[:, :, ::-1].copy(),
             left_depth_m=depth_m,
-            left_fire_ids=self._decode_fire_ids(_rgb_image(segmentation)),
+            left_fire_ids=fire_ids(
+                self._flames.values(), np.minimum(raw_depth_m, self.camera.max_depth_m), left_eye, left_target, up, focal
+            ),
         )
 
-    def _check_camera_positions(self, eye, target, left, right) -> None:
+    def _check_camera_positions(self, left_eye, right_eye, left, right) -> None:
         """A wrong baseline or a camera that didn't move would silently skew every range."""
-        looking_down = np.allclose(eye[:2], target[:2])
-        up = np.array([0.0, 1.0, 0.0] if looking_down else [0.0, 0.0, 1.0])
-        left_eye, right_eye, _, _ = get_parallel_stereo_views(eye, target, up, self.camera.baseline_m)
         for name, expected, response in (("left", left_eye, left), ("right", right_eye, right)):
             expected_ned = np.array(enu_to_ned(expected, self.ground_down_m))
             actual_ned = np.array(list(response.camera_position))
@@ -161,18 +192,6 @@ class UnrealSim:
                     "(north, east, down). Was Unreal started with Lustra's settings.json?"
                 )
 
-    def _decode_fire_ids(self, segmentation_rgb: np.ndarray) -> np.ndarray:
-        packed = _pack_rgb(segmentation_rgb)
-        fire_ids = np.full(packed.shape, -1, dtype=np.int32)
-        for fire_id, color in self._fire_colors.items():
-            fire_ids[packed == color] = fire_id
-        return fire_ids
-
 
 def _rgb_image(response) -> np.ndarray:
     return np.frombuffer(response.image_data_uint8, dtype=np.uint8).reshape(response.height, response.width, 3)
-
-
-def _pack_rgb(rgb) -> np.ndarray:
-    rgb = np.asarray(rgb, dtype=np.int32)
-    return (rgb[..., 0] << 16) | (rgb[..., 1] << 8) | rgb[..., 2]

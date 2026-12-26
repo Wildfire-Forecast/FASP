@@ -1,8 +1,8 @@
 """Stand-in for an Unreal level running Cosys-AirSim, for tests without Unreal.
 
-Speaks the plugin's network protocol and ray-traces a flat, speckled ground with
-flames as spheres. It is written from the plugin's documentation (north-east-down
-axes, image formats, segmentation by name) and shares no code with lustra, so a
+Speaks the plugin's network protocol and ray-traces a speckled hillside, rising to
+the east, with each block of flames as a glowing upright cylinder. It is written from the plugin's documentation (north-east-down
+axes, image formats) and shares no code with lustra, so a
 mistake in lustra's conversions shows up as a mismatch.
 
     python tests/fake_unreal.py PORT SETTINGS_JSON
@@ -12,13 +12,14 @@ import json
 import re
 import sys
 
-import cosysairsim
 import msgpackrpc
 import numpy as np
 
 GROUND_DOWN_M = 2.0  # the Player Start floats 2 m above the ground
+RISE_TO_EAST = 0.15
+MODELS = {"SM_LustraFlameTall", "SM_LustraFlameLow", "SM_LustraSmoke"}
 SKY_DEPTH_M = 65504.0
-SCENE, DEPTH_PLANAR, SEGMENTATION = 0, 1, 5
+SCENE, DEPTH_PLANAR = 0, 1
 
 
 def rotation(q):
@@ -39,8 +40,7 @@ class FakeUnreal:
         self.captured = set()
         (self.vehicle, vehicle_settings), = settings["Vehicles"].items()
         self.cameras = vehicle_settings["Cameras"]
-        self.colors = cosysairsim.VehicleClient.simGetSegmentationColorMap()
-        self.objects = {}  # name -> [centre, radius, segmentation id]
+        self.objects = {}  # name -> (asset, foot, height)
         self.position, self.rotation = np.zeros(3), np.eye(3)
         self.speckle = np.random.default_rng(0).integers(40, 160, (512, 512), dtype=np.uint8)
 
@@ -60,26 +60,12 @@ class FakeUnreal:
         return self.objects.pop(name, None) is not None
 
     def simSpawnObject(self, name, asset, pose, scale, physics, is_blueprint):
-        if asset != "SM_LustraFire":
+        if is_blueprint != (asset == "BP_LustraScorch") or not (is_blueprint or asset in MODELS):
             return ""
         while name in self.objects:
             name += "_1"
-        s = scale["x_val"]
-        # The flame mesh stands on its origin: 0.84 m tall and 0.62 m wide at scale 1.
-        centre = xyz(pose["position"]) - np.array([0.0, 0.0, 0.31 * s])
-        self.objects[name] = [centre, 0.31 * s, len(self.objects)]
+        self.objects[name] = (asset, xyz(pose["position"]), scale["z_val"])
         return name
-
-    def simSetSegmentationObjectID(self, pattern, object_id, is_regex):
-        assert is_regex
-        # Segmentation names are <mesh>_<component>_<object>_<number>.
-        found = [
-            o for name, o in self.objects.items()
-            if re.fullmatch(pattern, f"SM_LustraFire_0_{name}_73517", re.IGNORECASE)
-        ]
-        for o in found:
-            o[2] = object_id
-        return bool(found)
 
     def simSetVehiclePose(self, pose, ignore_collision, vehicle):
         assert vehicle == self.vehicle
@@ -121,38 +107,31 @@ class FakeUnreal:
 
         # With the forward component at 1, the ray parameter is the planar depth.
         with np.errstate(divide="ignore", invalid="ignore"):
-            depth = (GROUND_DOWN_M - eye[2]) / rays[..., 2]
-        depth[~((rays[..., 2] > 0) & (depth > 0))] = SKY_DEPTH_M
+            # Ground: down = GROUND_DOWN_M - RISE_TO_EAST * east
+            depth = (GROUND_DOWN_M - RISE_TO_EAST * eye[1] - eye[2]) / (rays[..., 2] + RISE_TO_EAST * rays[..., 1])
+        depth[~((rays[..., 2] + RISE_TO_EAST * rays[..., 1] > 0) & (depth > 0) & (depth < 5000))] = SKY_DEPTH_M
         ground = np.floor((eye + rays * depth[..., None])[..., :2] / 0.25).astype(np.int64) % 512
         grey = self.speckle[ground[..., 0], ground[..., 1]]
         scene = np.stack([grey, grey, grey // 2], axis=-1)
         scene[depth == SKY_DEPTH_M] = (120, 170, 250)
-        segmentation = np.zeros((height, width, 3), dtype=np.uint8)
 
-        for centre, radius, object_id in self.objects.values():
-            offset = self.rotation.T @ (centre - eye)
-            if offset[0] <= radius:
+        # Flames are see-through, so like in Unreal they are missing from the depth image.
+        nearest = depth.copy()
+        for asset, foot, height in self.objects.values():
+            if "Flame" not in asset:
                 continue
-            col, row = width / 2 + focal * offset[1] / offset[0], height / 2 + focal * offset[2] / offset[0]
-            reach = 2.0 * focal * radius / (offset[0] - radius) + 2
-            window = (slice(max(0, int(row - reach)), max(0, int(row + reach))),
-                      slice(max(0, int(col - reach)), max(0, int(col + reach))))
-            part = rays[window]
-            if part.size == 0:
-                continue
-            a = (part ** 2).sum(-1)
-            b = part @ (centre - eye)
-            root = b * b - a * ((centre - eye) @ (centre - eye) - radius ** 2)
+            offset = foot[:2] - eye[:2]
+            a = (rays[..., :2] ** 2).sum(-1)
+            b = rays[..., :2] @ offset
+            root = b * b - a * (offset @ offset - 4.0 ** 2)
             hit = np.where(root > 0, (b - np.sqrt(np.maximum(root, 0))) / a, np.inf)
-            nearer = hit < depth[window]
-            depth[window] = np.where(nearer, hit, depth[window])
-            # Speckled orange, fixed to the flame, so stereo has something to match.
-            surface = (eye + part * np.where(nearer, hit, 0)[..., None] - centre) / 0.2
-            shade = self.speckle[tuple(np.moveaxis(np.floor(surface).astype(np.int64)[..., :2] % 512, -1, 0))]
-            scene[window] = np.where(nearer[..., None],
-                                     np.stack([np.full_like(shade, 250), shade, np.zeros_like(shade)], -1), scene[window])
-            segmentation[window] = np.where(nearer[..., None], self.colors[object_id], segmentation[window])
-        return eye, {SCENE: scene, DEPTH_PLANAR: depth, SEGMENTATION: segmentation}
+            above = foot[2] - (eye[2] + hit * rays[..., 2])
+            shown = (hit > 0) & (hit < nearest) & (above > 0) & (above < height)
+            nearest[shown] = hit[shown]
+            surface = np.floor((eye + rays * np.where(shown, hit, 0)[..., None] - foot) / 0.2).astype(np.int64) % 512
+            shade = self.speckle[surface[..., 0], surface[..., 2]]
+            scene = np.where(shown[..., None], np.stack([np.full_like(shade, 250), shade, np.zeros_like(shade)], -1), scene)
+        return eye, {SCENE: scene, DEPTH_PLANAR: depth}
 
 
 if __name__ == "__main__":

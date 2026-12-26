@@ -10,30 +10,26 @@ def draw_topdown_map(
     yolo_ground_polygons=None,
     map_size_px=800,
     world_half_extent=80.0,
+    center_xy=(0.0, 0.0),
 ):
     canvas = np.ones((map_size_px, map_size_px, 3), dtype=np.uint8) * 245
 
     def world_to_pixel(x, y):
+        x, y = x - center_xy[0], y - center_xy[1]
         px = int((x + world_half_extent) / (2 * world_half_extent) * map_size_px)
         py = int(map_size_px - ((y + world_half_extent) / (2 * world_half_extent) * map_size_px))
         return px, py
 
-    for g in range(-80, 81, 20):
-        x1, y1 = world_to_pixel(g, -world_half_extent)
-        x2, y2 = world_to_pixel(g, world_half_extent)
-        cv2.line(canvas, (x1, y1), (x2, y2), (220, 220, 220), 1)
+    west, south = center_xy[0] - world_half_extent, center_xy[1] - world_half_extent
+    east, north = center_xy[0] + world_half_extent, center_xy[1] + world_half_extent
 
-        x1, y1 = world_to_pixel(-world_half_extent, g)
-        x2, y2 = world_to_pixel(world_half_extent, g)
-        cv2.line(canvas, (x1, y1), (x2, y2), (220, 220, 220), 1)
+    def draw_grid_line(a, b, is_axis):
+        cv2.line(canvas, world_to_pixel(*a), world_to_pixel(*b), (150,) * 3 if is_axis else (220,) * 3, 2 if is_axis else 1)
 
-    x1, y1 = world_to_pixel(0, -world_half_extent)
-    x2, y2 = world_to_pixel(0, world_half_extent)
-    cv2.line(canvas, (x1, y1), (x2, y2), (150, 150, 150), 2)
-
-    x1, y1 = world_to_pixel(-world_half_extent, 0)
-    x2, y2 = world_to_pixel(world_half_extent, 0)
-    cv2.line(canvas, (x1, y1), (x2, y2), (150, 150, 150), 2)
+    for g in range(20 * int(np.ceil(west / 20)), int(east) + 1, 20):
+        draw_grid_line((g, south), (g, north), g == 0)
+    for g in range(20 * int(np.ceil(south / 20)), int(north) + 1, 20):
+        draw_grid_line((west, g), (east, g), g == 0)
 
     dx, dy = world_to_pixel(drone_pos[0], drone_pos[1])
     cv2.circle(canvas, (dx, dy), 8, (255, 0, 0), -1)

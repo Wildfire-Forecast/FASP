@@ -1,38 +1,54 @@
-"""The simulated fires: which flames burn when, and each fire's true outline.
+"""The simulated fires: what burns when, and each fire's true outline.
 
 Spreading fires deliberately share nothing with lustra.prediction. Scoring a
 forecast against its own spread model would only show that the model agrees
-with itself. Here the head speed comes from a rule of thumb fitted to observed
+with itself. Here the head speed comes from rules of thumb fitted to observed
 wildfires, and patchy ground makes the outline irregular.
 
 References
 ----------
+Cruz, M. G. and Alexander, M. E. (2019). The 10% wind speed rule of thumb for
+    estimating a wildfire's forward rate of spread in forests and shrublands.
+    Annals of Forest Science 76, 44. Best above 30 km/h of wind and in dry
+    fuel, so it is a stretch at the default wind.
 Cruz, M. G., Alexander, M. E. and Kilinc, M. (2022). Wildfire Rates of Spread in
-    Grasslands under Critical Burning Conditions. Fire 5(2), 55. Fitted to
-    10 m winds of 20 to 62 km/h, so it is a stretch at the default wind.
+    Grasslands under Critical Burning Conditions. Fire 5(2), 55. The same for
+    grass, with 20 %.
 Alexander, M. E. (1985). Estimating the length-to-breadth ratio of elliptical
     forest fire patterns.
+McArthur, A. G. (1967). Fire behaviour in eucalypt forests. Uphill, the speed
+    doubles for every 10 degrees.
+Sullivan, A. L. et al. (2014). A downslope fire spread correction factor based
+    on landscape-scale fire behaviour. Environmental Modelling & Software 62,
+    153-163. Downhill, it levels off at about half the speed on flat ground.
 """
 
 from __future__ import annotations
 
-import heapq
 import math
 import random
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import cv2
 import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
 
-from .layout import GRID_RANGE, TILE_SIZE_M, WORLD_SEED, Flame, dry_ground, fire_layout
+from .layout import FLAME_BLOCK_M, SCORCH_BLOCK_M, SMOKE_BLOCK_M, TALL_FLAME_MIN_HEIGHT_M
+from .terrain import BARE, BUILT, FOREST, GRASS, SHRUB, Terrain
 
 XY = Tuple[float, float]
 
-CELL_M = 2.0
-IGNITION_RADIUS_M = 4.0
-# Grass counts as partly green, dirt patches as fully dry.
-GREEN_GROUND_SPEED = 0.5
+IGNITION_RADIUS_M = 6.0
+# Fires are worked out this far ahead when they are lit.
+MAX_SPREAD_S = 3 * 3600.0
+MAX_SLOPE_DEG = 20.0  # the uphill rule isn't tested on steeper ground
+
+# Share of the 10 m wind speed the head reaches.
+_WIND_SHARE = {FOREST: 0.10, SHRUB: 0.10, GRASS: 0.20, BARE: 0.01, BUILT: 0.0}
+# How long flames stand in one place, seconds. Rounded guesses, not fitted to data.
+_FLAMING_S = {FOREST: 90.0, SHRUB: 50.0, GRASS: 20.0, BARE: 10.0, BUILT: 0.0}
 
 
 @dataclass(frozen=True)
@@ -61,136 +77,215 @@ class FireTruth:
         return math.sqrt(self.area_m2 / math.pi)
 
 
-class StaticFires:
-    """Fires that never change, as in the original PyBullet scene."""
+@dataclass(frozen=True)
+class FlameBlock:
+    """Flames filling one square of ground."""
 
-    def __init__(self, specs, seed: int = 0):
-        self.names = [s.name for s in specs]
-        self._specs = list(specs)
-        rng = random.Random(seed)
-        self._pending = [fire_layout(s.center_xy, s.radius_m, s.flame_count, s.max_scale, rng) for s in specs]
+    fire_index: int
+    position: Tuple[float, float, float]
+    yaw_rad: float
+    height_m: float
 
-    def new_flames(self, elapsed_s: float) -> List[List[Flame]]:
-        """Per fire, the flames lit since the previous call."""
-        pending, self._pending = self._pending, [[] for _ in self._specs]
-        return pending
-
-    def truth(self, elapsed_s: float) -> List[FireTruth]:
-        truths = []
-        for s in self._specs:
-            angles = [2 * math.pi * i / 48 for i in range(48)]
-            ring = [
-                (s.center_xy[0] + s.radius_m * math.cos(a), s.center_xy[1] + s.radius_m * math.sin(a)) for a in angles
-            ]
-            truths.append(FireTruth(s.name, math.pi * s.radius_m ** 2, s.center_xy, [ring]))
-        return truths
+    @property
+    def is_tall(self) -> bool:
+        return self.height_m >= TALL_FLAME_MIN_HEIGHT_M
 
 
-class SpreadingFires:
-    """Fires that start small and spread downwind until they reach the edge of the world.
+@dataclass(frozen=True)
+class BurningScene:
+    """Everything of the fires that should be standing in the level at one moment."""
 
-    Every ground cell gets the earliest time any fire can reach it, so fires
-    that meet share the ground between them instead of overlapping.
-    """
+    flames: Dict[Tuple[int, int], FlameBlock]
+    smoke: Dict[Tuple[int, int], Tuple[float, float, float]]
+    scorched: Dict[Tuple[int, int], Tuple[float, float, float]]
 
-    def __init__(self, specs, wind: Wind, seed: int = 0):
-        self.names = [s.name for s in specs]
+
+def slope_factor(slope_deg):
+    """Speed relative to flat ground, for a slope in the direction of spread (negative is downhill)."""
+    s = np.clip(slope_deg, -MAX_SLOPE_DEG, MAX_SLOPE_DEG)
+    doubling = np.exp2(np.abs(s) / 10.0)
+    return np.where(s >= 0, doubling, doubling / (2.0 * doubling - 1.0))
+
+
+class Fires:
+    """Fires described by when they reach each cell of the terrain and how long it then burns."""
+
+    def __init__(self, names: Sequence[str], terrain: Terrain, arrival_s: np.ndarray, owner: np.ndarray,
+                 flaming_s: np.ndarray, wind: Wind, seed: int):
+        self.names = list(names)
+        self.terrain = terrain
         self.wind = wind
-        # 20 % of the 10 m wind speed, for fully dry grass.
-        self.head_speed_ms = 0.2 * wind.speed_10m_ms
-        wind_kmh = 3.6 * wind.speed_10m_ms
-        length_to_breadth = 1.0 + 0.0012 * min(wind_kmh, 50.0) ** 2.154
-        self._eccentricity = math.sqrt(1.0 - 1.0 / length_to_breadth ** 2)
+        self.cell_m = terrain.cell_m
+        self.arrival_s, self.owner = arrival_s, owner
+        self._cells = arrival_s.shape[0]
+        self._ends_s = arrival_s + flaming_s
+        self._seed = seed
 
-        self._rng = random.Random(seed)
-        self._cells_per_side = int(2 * GRID_RANGE * TILE_SIZE_M / CELL_M)
-        # Tiles are centred on multiples of the tile size.
-        self._west = self._south = -(GRID_RANGE + 0.5) * TILE_SIZE_M
-        self.arrival_s, self.owner = self._spread([s.center_xy for s in specs], self._ground_speed())
-        self._shown_until_s = -math.inf
+        x, y = self._centers()
+        cover, canopy = terrain.cover_at(x, y), terrain.canopy_at(x, y)
+        rng = np.random.default_rng(seed)
+        height = np.select([cover == FOREST, cover == SHRUB], [1.4 * canopy, 4.0], 2.0)
+        self._flame_height_m = height * rng.uniform(0.8, 1.2, height.shape)
 
-    def new_flames(self, elapsed_s: float) -> List[List[Flame]]:
-        """Per fire, the flames lit since the previous call."""
-        lit = (self.arrival_s > self._shown_until_s) & (self.arrival_s <= elapsed_s)
-        self._shown_until_s = elapsed_s
-        flames = [[] for _ in self.names]
-        for row, col in zip(*np.nonzero(lit)):
-            # A flame on every other cell already looks like a closed front.
-            if (row + col) % 2 == 0:
-                x, y = self._cell_center(row, col)
-                flames[self.owner[row, col]].append(
-                    Flame((x, y, 0.0), self._rng.uniform(0, 2 * math.pi), self._rng.uniform(2.0, 5.0))
-                )
-        return flames
+        self._flame_start, self._flame_end = self._blocks(FLAME_BLOCK_M)
+        self._smoke_start, self._smoke_end = self._blocks(SMOKE_BLOCK_M)
+        k = self._per_block(SCORCH_BLOCK_M)
+        self._scorch_at = self._grouped(arrival_s, k).max(axis=(1, 3))
+
+    @classmethod
+    def static(cls, specs, terrain: Terrain, wind: Wind, seed: int = 0) -> "Fires":
+        """Fires that never change, as in the original PyBullet scene."""
+        cells = terrain.cover.shape[0] - 1
+        arrival, owner = np.full((cells, cells), np.inf), np.full((cells, cells), -1, np.int32)
+        for index, spec in enumerate(specs):
+            inside = _within(terrain, spec.center_xy, spec.radius_m)
+            arrival[inside], owner[inside] = 0.0, index
+        return cls([s.name for s in specs], terrain, arrival, owner, np.full_like(arrival, np.inf), wind, seed)
+
+    @classmethod
+    def spreading(cls, specs, terrain: Terrain, wind: Wind, seed: int = 0) -> "Fires":
+        """Fires that start small and spread with the wind and uphill.
+
+        Every cell gets the earliest time any fire can reach it, so fires that
+        meet share the ground between them instead of overlapping.
+        """
+        arrival, owner = _spread([s.center_xy for s in specs], terrain, wind, seed)
+        cell_cover = terrain.cover[:-1, :-1]
+        flaming = np.vectorize(_FLAMING_S.get, otypes=[float])(np.arange(5))[cell_cover]
+        return cls([s.name for s in specs], terrain, arrival, owner, flaming, wind, seed)
+
+    def scene(self, elapsed_s: float, near_xy: XY, flame_range_m: float, smoke_range_m: float) -> BurningScene:
+        """What burns, smokes and is burnt around a point."""
+        flames = {}
+        k = self._per_block(FLAME_BLOCK_M)
+        for r, c in self._active(self._flame_start, self._flame_end, elapsed_s, near_xy, FLAME_BLOCK_M, flame_range_m):
+            cells = np.s_[r * k:(r + 1) * k, c * k:(c + 1) * k]
+            first = np.unravel_index(np.argmin(self.arrival_s[cells]), (k, k))
+            flames[r, c] = FlameBlock(
+                int(self.owner[cells][first]), self._ground_point(r, c, FLAME_BLOCK_M),
+                random.Random(f"{self._seed}/{r}/{c}").uniform(0, 2 * math.pi),
+                float(np.max(self._flame_height_m[cells])),
+            )
+        smoke = {
+            (r, c): self._ground_point(r, c, SMOKE_BLOCK_M)
+            for r, c in self._active(self._smoke_start, self._smoke_end, elapsed_s, near_xy, SMOKE_BLOCK_M, smoke_range_m)
+        }
+        scorched = {
+            (r, c): self._ground_point(r, c, SCORCH_BLOCK_M)
+            for r, c in self._active(self._scorch_at, np.full_like(self._scorch_at, np.inf), elapsed_s, near_xy,
+                                     SCORCH_BLOCK_M, flame_range_m)
+        }
+        return BurningScene(flames, smoke, scorched)
 
     def truth(self, elapsed_s: float) -> List[FireTruth]:
         truths = []
         for index, name in enumerate(self.names):
             burned = (self.owner == index) & (self.arrival_s <= elapsed_s)
             rows, cols = np.nonzero(burned)
-            center = self._cell_center(rows.mean(), cols.mean())
-            truths.append(FireTruth(name, float(burned.sum()) * CELL_M ** 2, center, self._outlines(burned)))
+            center = (float(self._at(cols.mean() + 0.5)), float(self._at(rows.mean() + 0.5)))
+            truths.append(FireTruth(name, float(burned.sum()) * self.cell_m ** 2, center,
+                                    self._outlines(burned, rows, cols)))
         return truths
 
-    def _cell_center(self, row: float, col: float) -> XY:
-        return float(self._west + (col + 0.5) * CELL_M), float(self._south + (row + 0.5) * CELL_M)
+    def _at(self, cells):
+        """Coordinate of a (fractional) cell index."""
+        return cells * self.cell_m - self.terrain.half_size_m
 
-    def _outlines(self, burned: np.ndarray) -> List[List[XY]]:
+    def _centers(self):
+        middle = self._at(np.arange(self._cells) + 0.5)
+        return np.meshgrid(middle, middle)
+
+    def _per_block(self, block_m: float) -> int:
+        k = int(round(block_m / self.cell_m))
+        if k * self.cell_m != block_m or self._cells % k:
+            raise ValueError(f"The terrain can't be divided into blocks of {block_m} m")
+        return k
+
+    @staticmethod
+    def _grouped(grid: np.ndarray, k: int) -> np.ndarray:
+        n = grid.shape[0] // k
+        return grid.reshape(n, k, n, k)
+
+    def _blocks(self, block_m: float):
+        """When each block's first cell lights and its last cell goes out."""
+        k = self._per_block(block_m)
+        ends = np.where(np.isfinite(self.arrival_s), self._ends_s, -np.inf)
+        return self._grouped(self.arrival_s, k).min(axis=(1, 3)), self._grouped(ends, k).max(axis=(1, 3))
+
+    def _active(self, start, end, elapsed_s, near_xy, block_m, range_m):
+        rows, cols = np.nonzero((start <= elapsed_s) & (elapsed_s < end))
+        x, y = ((i + 0.5) * block_m - self.terrain.half_size_m for i in (cols, rows))
+        near = np.hypot(x - near_xy[0], y - near_xy[1]) <= range_m
+        return list(zip(rows[near].tolist(), cols[near].tolist()))
+
+    def _ground_point(self, row: int, col: int, block_m: float) -> Tuple[float, float, float]:
+        x, y = ((i + 0.5) * block_m - self.terrain.half_size_m for i in (col, row))
+        return x, y, self.terrain.height(x, y)
+
+    def _outlines(self, burned: np.ndarray, rows: np.ndarray, cols: np.ndarray) -> List[List[XY]]:
         # Contours run through cell centres; enlarging the mask puts them on the cell edges.
         k = 4
-        mask = np.kron(burned.astype(np.uint8), np.ones((k, k), np.uint8))
+        top, left = rows.min(), cols.min()
+        part = burned[top:rows.max() + 1, left:cols.max() + 1]
+        mask = np.kron(part.astype(np.uint8), np.ones((k, k), np.uint8))
         contours, _ = cv2.findContours(np.pad(mask, 1), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         return [
-            [(float(self._west + (u - 0.5) * CELL_M / k), float(self._south + (v - 0.5) * CELL_M / k))
-             for u, v in contour[:, 0]]
+            [(float(self._at(left + (u - 0.5) / k)), float(self._at(top + (v - 0.5) / k))) for u, v in contour[:, 0]]
             for contour in contours if len(contour) >= 3
         ]
 
-    def _ground_speed(self) -> np.ndarray:
-        """Relative spread speed per cell: slower on green ground, and patchy everywhere."""
-        is_dry = dry_ground(WORLD_SEED)
-        speed = np.empty((self._cells_per_side, self._cells_per_side))
-        patches = {}
-        for row in range(self._cells_per_side):
-            for col in range(self._cells_per_side):
-                x, y = self._cell_center(row, col)
-                tile = (row * CELL_M // TILE_SIZE_M, col * CELL_M // TILE_SIZE_M)
-                patch = patches.setdefault(tile, self._rng.uniform(0.6, 1.4))
-                speed[row, col] = patch * (1.0 if is_dry(x, y) else GREEN_GROUND_SPEED)
-        return speed
 
-    def _spread(self, centers: Sequence[XY], ground_speed: np.ndarray):
-        """Earliest arrival time and owning fire per cell (shortest paths over the grid)."""
-        n = self._cells_per_side
-        steps = []
-        for dr in range(-3, 4):
-            for dc in range(-3, 4):
-                if math.gcd(dr, dc) == 1:
-                    off_wind = math.atan2(dr, dc) - self.wind.toward_rad
-                    # Ellipse with the ignition point at its rear focus.
-                    e = self._eccentricity
-                    speed = self.head_speed_ms * (1.0 - e) / (1.0 - e * math.cos(off_wind))
-                    steps.append((dr, dc, CELL_M * math.hypot(dr, dc) / speed))
+def _within(terrain: Terrain, center: XY, radius_m: float) -> np.ndarray:
+    middle = (np.arange(terrain.cover.shape[0] - 1) + 0.5) * terrain.cell_m - terrain.half_size_m
+    return np.hypot(middle[None] - center[0], middle[:, None] - center[1]) <= radius_m
 
-        arrival = np.full((n, n), np.inf)
-        owner = np.full((n, n), -1, dtype=np.int32)
-        queue = []
-        for index, center in enumerate(centers):
-            for row in range(n):
-                for col in range(n):
-                    if math.dist(self._cell_center(row, col), center) <= IGNITION_RADIUS_M:
-                        arrival[row, col], owner[row, col] = 0.0, index
-                        queue.append((0.0, row, col))
-        heapq.heapify(queue)
-        while queue:
-            time_s, row, col = heapq.heappop(queue)
-            if time_s > arrival[row, col]:
+
+def _spread(centers: Sequence[XY], terrain: Terrain, wind: Wind, seed: int):
+    """Earliest arrival time and owning fire per cell (shortest paths over the grid)."""
+    cell = terrain.cell_m
+    n = terrain.cover.shape[0] - 1
+    rng = np.random.default_rng(seed)
+    patch = cv2.resize(rng.uniform(0.6, 1.4, (n // 8 + 1, n // 8 + 1)), (n, n), interpolation=cv2.INTER_LINEAR)
+    share = np.vectorize(_WIND_SHARE.get, otypes=[float])(np.arange(5))[terrain.cover[:-1, :-1]]
+    head_ms = share * wind.speed_10m_ms * patch
+    h = terrain.heights_m
+    height = (h[:-1, :-1] + h[1:, :-1] + h[:-1, 1:] + h[1:, 1:]) / 4.0
+
+    # Alexander (1985): the stronger the wind, the narrower the ellipse.
+    length_to_breadth = 1.0 + 0.0012 * min(3.6 * wind.speed_10m_ms, 50.0) ** 2.154
+    e = math.sqrt(1.0 - 1.0 / length_to_breadth ** 2)
+
+    index = np.arange(n * n, dtype=np.int32).reshape(n, n)
+    sources, targets, seconds = [], [], []
+    for dr in range(-2, 3):
+        for dc in range(-2, 3):
+            if math.gcd(dr, dc) != 1:
                 continue
-            for dr, dc, seconds in steps:
-                r, c = row + dr, col + dc
-                if 0 <= r < n and 0 <= c < n:
-                    reached = time_s + seconds * 2.0 / (ground_speed[row, col] + ground_speed[r, c])
-                    if reached < arrival[r, c]:
-                        arrival[r, c], owner[r, c] = reached, owner[row, col]
-                        heapq.heappush(queue, (reached, r, c))
-        return arrival, owner
+            here = np.s_[max(0, -dr):n - max(0, dr), max(0, -dc):n - max(0, dc)]
+            there = np.s_[max(0, dr):n + min(0, dr), max(0, dc):n + min(0, dc)]
+            distance = cell * math.hypot(dr, dc)
+            slope_deg = np.degrees(np.arctan((height[there] - height[here]) / distance))
+            # Ellipse with the ignition point at its rear focus.
+            off_wind = math.atan2(dr, dc) - wind.toward_rad
+            shape = (1.0 - e) / (1.0 - e * math.cos(off_wind))
+            speed = (head_ms[here] + head_ms[there]) / 2.0 * shape * slope_factor(slope_deg)
+            speed = np.where((head_ms[here] > 0) & (head_ms[there] > 0), speed, 0.0)
+            ok = speed > 1e-4
+            sources.append(index[here][ok])
+            targets.append(index[there][ok])
+            seconds.append((distance / speed[ok]).astype(np.float32))
+    graph = coo_matrix((np.concatenate(seconds), (np.concatenate(sources), np.concatenate(targets))),
+                       shape=(n * n, n * n)).tocsr()
+
+    fire_of = {}
+    for fire, center in enumerate(centers):
+        for i in index[_within(terrain, center, IGNITION_RADIUS_M)]:
+            fire_of.setdefault(int(i), fire)
+    starts = list(fire_of)
+    arrival, _, origin = dijkstra(graph, indices=starts, min_only=True, return_predecessors=True, limit=MAX_SPREAD_S)
+    owner = np.full(n * n, -1, np.int32)
+    reached = np.isfinite(arrival)
+    lookup = np.full(n * n, -1, np.int32)
+    lookup[starts] = [fire_of[i] for i in starts]
+    owner[reached] = lookup[origin[reached]]
+    return arrival.reshape(n, n), owner.reshape(n, n)

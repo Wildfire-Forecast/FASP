@@ -2,11 +2,12 @@
 Everything Lustra needs on the Unreal PC, without clicking through the editor.
 
   .\lustra.ps1 setup   install the plugin and Python packages, and build the level (once)
+  .\lustra.ps1 build   only build the level again, after changing it
   .\lustra.ps1 check   start the level if needed, check it, save sample images
   .\lustra.ps1 run     start the level if needed, then the Lustra app
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet("setup", "check", "run")][string]$Command,
+    [Parameter(Mandatory)][ValidateSet("setup", "build", "check", "run")][string]$Command,
     [string]$EngineDir
 )
 $ErrorActionPreference = "Stop"
@@ -88,6 +89,19 @@ function Start-Simulator {
     }
 }
 
+function Build-Level($editor) {
+    Invoke-Python -W ignore::RuntimeWarning -m lustra.sim.config $Settings
+    $files = Join-Path $Saved "level"
+    Invoke-Python -m lustra.world.export $files
+    Write-Host "Building the level in Unreal. The editor opens and closes by itself."
+    $result = Join-Path $Saved "lustra_build_result.txt"
+    Remove-Item $result -ErrorAction SilentlyContinue
+    $script = Join-Path $PSScriptRoot "Scripts\build_level.py"
+    Start-Process $editor -Wait -ArgumentList @("`"$Project`"", "-ExecutePythonScript=`"$script`"")
+    $text = if (Test-Path $result) { Get-Content $result -Raw } else { "The editor closed early. See $Saved\Logs\LustraSim.log" }
+    if ($text.Trim() -ne "OK") { throw "Building the level failed:`n$text" }
+}
+
 Push-Location $RepoRoot
 try {
     switch ($Command) {
@@ -100,17 +114,10 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw "Could not create .venv. Is Python 3 installed?" }
             }
             Invoke-Python -m pip install -r requirements.txt
-            Invoke-Python -W ignore::RuntimeWarning -m lustra.sim.config $Settings
-
-            Write-Host "Building the level in Unreal. The editor opens and closes by itself."
-            $result = Join-Path $Saved "lustra_build_result.txt"
-            Remove-Item $result -ErrorAction SilentlyContinue
-            $script = Join-Path $PSScriptRoot "Scripts\build_level.py"
-            Start-Process $editor -Wait -ArgumentList @("`"$Project`"", "-ExecutePythonScript=`"$script`"")
-            $text = if (Test-Path $result) { Get-Content $result -Raw } else { "The editor closed early. See $Saved\Logs\LustraSim.log" }
-            if ($text.Trim() -ne "OK") { throw "Building the level failed:`n$text" }
+            Build-Level $editor
             Write-Host "Done. Next: .\lustra.ps1 check"
         }
+        "build" { Build-Level (Get-Editor); Write-Host "Done. Next: .\lustra.ps1 check" }
         "check" { Start-Simulator; Invoke-Python -m lustra.sim.check }
         "run" { Start-Simulator; Invoke-Python main.py }
     }

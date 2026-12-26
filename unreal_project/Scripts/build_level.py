@@ -1,55 +1,310 @@
-"""Import Lustra's models and build the level /Game/Lustra/LustraWorld.
+"""Import the Izmir map and build the level /Game/Lustra/LustraWorld.
 
-Runs inside the Unreal editor; "lustra.ps1 setup" starts it. Running it again
-rebuilds the level from scratch. The layout comes from WORLD_SEED in
-lustra/world/layout.py.
+Runs inside the Unreal editor; "lustra.ps1 setup" and "lustra.ps1 build" start
+it. Before that, "python -m lustra.world.export" has written the models, plant
+positions and level.json to Saved/level. Running it again rebuilds the level.
+
+Unreal's x is north, its y is east, and its unit is the centimetre.
 """
 
-import math
+import array
+import json
 import os
-import sys
-import tempfile
 import traceback
 
 import unreal
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, REPO_ROOT)
-
-from lustra.world.glb import export_all  # noqa: E402
-from lustra.world.layout import FLAME_ASSET, FLAME_HALF_WIDTH_M, biome_layout  # noqa: E402
-
+SAVED_DIR = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir())
+INPUT_DIR = os.path.join(SAVED_DIR, "level")
 CONTENT_DIR = "/Game/Lustra"
 LEVEL_PATH = f"{CONTENT_DIR}/LustraWorld"
 # lustra.ps1 looks for this file, because the editor's exit code says nothing
 # about whether the script succeeded.
-RESULT_FILE = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()),
-                           "lustra_build_result.txt")
+RESULT_FILE = os.path.join(SAVED_DIR, "lustra_build_result.txt")
+
+# Fire and smoke, in centimetres and seconds
+SMOKE_LIFE_S = 26.0
+FLAME_BRIGHTNESS = 4.0
+# Beyond these distances plants aren't drawn.
+PLANT_RANGE_CM = {"SM_LustraShrub": 30000, "SM_LustraGrass": 9000}
+PINE_RANGE_CM = 250000
 
 assets = unreal.EditorAssetLibrary
+tools = unreal.AssetToolsHelpers.get_asset_tools()
+materials = unreal.MaterialEditingLibrary
+meshes_editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
 
 
-def import_meshes():
-    """Import every model as /Game/Lustra/<asset name> and return {asset name: StaticMesh}."""
-    glb_paths = export_all(os.path.join(REPO_ROOT, "assets_new"), tempfile.mkdtemp(prefix="lustra_glb_"))
+def replace_asset(name, asset_class, factory):
+    path = f"{CONTENT_DIR}/{name}"
+    if assets.does_asset_exist(path):
+        assets.delete_asset(path)
+    asset = tools.create_asset(name, CONTENT_DIR, asset_class, factory)
+    if asset is None:
+        raise RuntimeError(f"Could not create {path}")
+    return asset
+
+
+def import_file(path, directory):
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", path)
+    task.set_editor_property("destination_path", directory)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("save", True)
+    task.set_editor_property("async_", False)
+    tools.import_asset_tasks([task])
+
+
+# --- Materials --------------------------------------------------------------
+
+class MaterialBuilder:
+    """A material made of a few pieces of shader code instead of a large node graph."""
+
+    def __init__(self, name):
+        self.material = replace_asset(f"M_Lustra{name}", unreal.Material, unreal.MaterialFactoryNew())
+
+    def set(self, **properties):
+        for name, value in properties.items():
+            self.material.set_editor_property(name, value)
+        return self
+
+    def node(self, node_class, **properties):
+        node = materials.create_material_expression(self.material, node_class, -800, 0)
+        for name, value in properties.items():
+            node.set_editor_property(name, value)
+        return node
+
+    def uv(self, index):
+        return self.node(unreal.MaterialExpressionTextureCoordinate, coordinate_index=index)
+
+    def texture(self, texture):
+        kind = unreal.MaterialSamplerType.SAMPLERTYPE_COLOR
+        if not texture.get_editor_property("srgb"):
+            kind = unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR
+        return self.node(unreal.MaterialExpressionTextureObject, texture=texture, sampler_type=kind)
+
+    def to_camera(self):
+        """Vector from the object to the camera that is looking."""
+        difference = self.node(unreal.MaterialExpressionSubtract)
+        self.link(self.node(unreal.MaterialExpressionCameraPositionWS), difference, "A")
+        self.link(self.node(unreal.MaterialExpressionObjectPositionWS), difference, "B")
+        short = self.node(unreal.MaterialExpressionTruncateLWC)
+        self.link(difference, short, "")
+        return short
+
+    def axis(self, x, y, z):
+        """A direction of the model, as it stands in the level."""
+        turned = self.node(
+            unreal.MaterialExpressionTransform,
+            transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
+            transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD,
+        )
+        self.link(self.node(unreal.MaterialExpressionConstant3Vector, constant=unreal.LinearColor(x, y, z, 0)), turned, "")
+        return turned
+
+    def link(self, source, target, name):
+        if not materials.connect_material_expressions(source, "", target, name):
+            raise RuntimeError(f"Could not connect {source.get_name()} to {target.get_name()}.{name}")
+
+    def code(self, output, channels, code, **inputs):
+        """Compute a material output (such as MP_BASE_COLOR) from the named inputs."""
+        node = self.node(
+            unreal.MaterialExpressionCustom, code=code,
+            output_type=getattr(unreal.CustomMaterialOutputType, f"CMOT_FLOAT{channels}"),
+            inputs=[unreal.CustomInput(input_name=name) for name in inputs],
+        )
+        for name, source in inputs.items():
+            self.link(source, node, name)
+        if not materials.connect_material_property(node, "", getattr(unreal.MaterialProperty, output)):
+            raise RuntimeError(f"Could not connect {output}")
+        return self
+
+    def finish(self, *usages):
+        for usage in usages:
+            materials.set_material_usage(self.material, usage)
+        materials.recompile_material(self.material)
+        assets.save_loaded_asset(self.material)
+        return self.material
+
+
+FLAT = "return Value;"
+CELL = "float2 uv = (float2(fmod(Cell, {n}), floor(Cell / {n})) + UV) / {n};"
+
+
+def plant_material(name, texture):
+    m = MaterialBuilder(name).set(
+        blend_mode=unreal.BlendMode.BLEND_MASKED, two_sided=True,
+        shading_model=unreal.MaterialShadingModel.MSM_TWO_SIDED_FOLIAGE, opacity_mask_clip_value=0.4,
+    )
+    picture, uv = m.texture(texture), m.uv(0)
+    # No two plants are quite the same colour.
+    tint = "float3 c = Texture2DSample(Tex, TexSampler, UV).rgb * lerp(0.75, 1.2, R) * lerp(float3(1.08, 1.0, 0.85), 1, frac(R * 7));"
+    random = m.node(unreal.MaterialExpressionPerInstanceRandom)
+    m.code("MP_BASE_COLOR", 3, tint + "return c;", Tex=picture, UV=uv, R=random)
+    m.code("MP_SUBSURFACE_COLOR", 3, tint + "return c * 0.45;", Tex=picture, UV=uv, R=random)
+    m.code("MP_OPACITY_MASK", 1, "return Texture2DSample(Tex, TexSampler, UV).a;", Tex=picture, UV=uv)
+    m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=0.75))
+    return m.finish(unreal.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES)
+
+
+def solid_material(name, texture, scale=1.0):
+    m = MaterialBuilder(name)
+    m.code("MP_BASE_COLOR", 3, f"return Texture2DSample(Tex, TexSampler, UV * {scale}).rgb;", Tex=m.texture(texture), UV=m.uv(0))
+    m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=0.95))
+    return m.finish(unreal.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES)
+
+
+def ground_material(textures, half_size_m):
+    """Needle litter, dry grass and bare soil, mixed by the cover map. The UVs are kilometres."""
+    m = MaterialBuilder("Ground")
+    near = """
+float2 metres = float2(UV.x, 1 - UV.y) * 1000;
+float2 map = float2(metres.x + HALF, HALF - metres.y) / (2 * HALF);
+float3 w = Texture2DSample(Weights, WeightsSampler, map).rgb;
+w /= max(w.r + w.g + w.b, 0.01);
+float2 fine = metres / 3.5, coarse = metres.yx / 41;
+float3 c = w.r * Texture2DSample(Litter, LitterSampler, fine).rgb
+         + w.g * Texture2DSample(Grass, GrassSampler, fine).rgb
+         + w.b * Texture2DSample(Soil, SoilSampler, fine).rgb;
+float patch = Texture2DSample(Soil, SoilSampler, coarse).g;
+return c * lerp(0.75, 1.25, saturate((patch - 0.15) * 3));
+""".replace("HALF", f"{half_size_m:.1f}")
+    m.code("MP_BASE_COLOR", 3, near, UV=m.uv(0), Weights=m.texture(textures["ground_weights"]),
+           Litter=m.texture(textures["ground_litter"]), Grass=m.texture(textures["ground_grass"]),
+           Soil=m.texture(textures["ground_soil"]))
+    m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
+    return m.finish()
+
+
+def far_ground_material(photo, far_half_size_m):
+    m = MaterialBuilder("FarGround")
+    m.code("MP_BASE_COLOR", 3, f"""
+float2 metres = float2(UV.x, 1 - UV.y) * 1000;
+float2 map = float2(metres.x + {far_half_size_m:.1f}, {far_half_size_m:.1f} - metres.y) / {2 * far_half_size_m:.1f};
+return Texture2DSample(Photo, PhotoSampler, map).rgb;""", UV=m.uv(0), Photo=m.texture(photo))
+    m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
+    return m.finish()
+
+
+def flame_material(texture):
+    """Upright pictures that turn towards the camera and play an 8 x 8 frame loop."""
+    m = MaterialBuilder("Flame").set(
+        blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT, shading_model=unreal.MaterialShadingModel.MSM_UNLIT, two_sided=True)
+    picture, uv, extra, time = m.texture(texture), m.uv(0), m.uv(2), m.node(unreal.MaterialExpressionTime)
+    cell = "float Cell = floor(frac(Time * 24 / 64 + Extra.x) * 64);" + CELL.format(n=8)
+    m.code("MP_EMISSIVE_COLOR", 3, cell + f"return Texture2DSample(Tex, TexSampler, uv).rgb * {FLAME_BRIGHTNESS};",
+           Tex=picture, UV=uv, Extra=extra, Time=time)
+    m.code("MP_OPACITY", 1, cell + "return Texture2DSample(Tex, TexSampler, uv).a;", Tex=picture, UV=uv, Extra=extra, Time=time)
+    m.code("MP_WORLD_POSITION_OFFSET", 3, """
+float3 right = normalize(cross(float3(0, 0, 1), ToCamera));
+return (right - Along) * Offset.x * 100;""", ToCamera=m.to_camera(), Along=m.axis(1, 0, 0), Offset=m.uv(1))
+    return m.finish()
+
+
+def smoke_material(texture):
+    """Puffs that rise, drift downwind (the model's Unreal y), grow and fade, over and over."""
+    m = MaterialBuilder("Smoke").set(
+        blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT, shading_model=unreal.MaterialShadingModel.MSM_UNLIT, two_sided=True)
+    picture, uv, extra, time = m.texture(texture), m.uv(0), m.uv(2), m.node(unreal.MaterialExpressionTime)
+    age = f"float age = frac(Time / {SMOKE_LIFE_S} + Extra.x);"
+    cell = "float Cell = floor(Extra.y * 15.99);" + CELL.format(n=4)
+    m.code("MP_EMISSIVE_COLOR", 3, age + cell + "return Texture2DSample(Tex, TexSampler, uv).rgb * lerp(0.55, 1.1, age);",
+           Tex=picture, UV=uv, Extra=extra, Time=time)
+    m.code("MP_OPACITY", 1, age + cell + """
+return Texture2DSample(Tex, TexSampler, uv).a * 0.45 * smoothstep(0, 0.12, age) * (1 - smoothstep(0.55, 1, age));""",
+           Tex=picture, UV=uv, Extra=extra, Time=time)
+    m.code("MP_WORLD_POSITION_OFFSET", 3, age + """
+float3 toward = normalize(ToCamera);
+float3 right = normalize(cross(float3(0, 0, 1), toward + float3(0.001, 0, 0)));
+float3 upward = cross(toward, right);
+float size = lerp(9, 39, age);
+float3 placed = (Along * Offset.x + float3(0, 0, 1) * Offset.y) * 100;
+return (right * Offset.x + upward * Offset.y) * size * 100 - placed
+     + float3(0, 0, 600 + 5500 * age) + Downwind * 6000 * pow(age, 1.3);""",
+           ToCamera=m.to_camera(), Along=m.axis(1, 0, 0), Downwind=m.axis(0, 1, 0), Offset=m.uv(1), Extra=extra, Time=time)
+    return m.finish()
+
+
+def scorch_blueprint():
+    """A decal that blackens the ground and the plants on one block of burnt ground."""
+    m = MaterialBuilder("Scorch").set(
+        material_domain=unreal.MaterialDomain.MD_DEFERRED_DECAL, blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT)
+    m.code("MP_BASE_COLOR", 3, "return float3(0.018, 0.016, 0.015) + 0 * UV.x;", UV=m.uv(0))
+    m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
+    m.code("MP_OPACITY", 1, "float2 edge = smoothstep(0, 0.2, 0.5 - abs(UV - 0.5)); return 0.9 * edge.x * edge.y;", UV=m.uv(0))
+    material = m.finish()
+
+    factory = unreal.BlueprintFactory()
+    factory.set_editor_property("parent_class", unreal.Actor)
+    blueprint = replace_asset("BP_LustraScorch", unreal.Blueprint, factory)
+    subobjects = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+    root = subobjects.k2_gather_subobject_data_for_blueprint(blueprint)[0]
+    handle, reason = subobjects.add_new_subobject(unreal.AddNewSubobjectParams(
+        parent_handle=root, new_class=unreal.DecalComponent, blueprint_context=blueprint))
+    library = unreal.SubobjectDataBlueprintFunctionLibrary
+    decal = library.get_object(library.get_data(handle))
+    if not isinstance(decal, unreal.DecalComponent):
+        raise RuntimeError(f"Could not add a decal to BP_LustraScorch: {reason}")
+    decal.set_editor_property("decal_material", material)
+    # 16 m blocks, with an overlap where the edges fade. Decals look along their x axis, so point that down.
+    decal.set_editor_property("decal_size", unreal.Vector(3000, 1050, 1050))
+    decal.set_editor_property("relative_rotation", unreal.Rotator(roll=0, pitch=-90, yaw=0))
+    unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
+    assets.save_loaded_asset(blueprint)
+    return blueprint
+
+
+def import_textures(level):
+    names = sorted({t for t in level["surface_textures"].values() if t}
+                   | {"ground_litter.jpg", "ground_grass.jpg", "ground_soil.jpg", "far_photo.jpg"})
+    paths = [os.path.join(level["texture_dir"], n) for n in names] + [os.path.join(INPUT_DIR, "ground_weights.png")]
+    textures = {}
+    for path in paths:
+        name = os.path.splitext(os.path.basename(path))[0]
+        import_file(path, f"{CONTENT_DIR}/Textures")
+        texture = assets.load_asset(f"{CONTENT_DIR}/Textures/{name}")
+        if not isinstance(texture, unreal.Texture2D):
+            raise RuntimeError(f"Could not import {path}")
+        if name == "ground_weights":
+            texture.set_editor_property("srgb", False)
+            texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP)
+        if name in ("ground_weights", "far_photo"):
+            texture.set_editor_property("address_x", unreal.TextureAddress.TA_CLAMP)
+            texture.set_editor_property("address_y", unreal.TextureAddress.TA_CLAMP)
+        assets.save_loaded_asset(texture)
+        textures[name] = texture
+    return textures
+
+
+def make_materials(level, textures):
+    def picture(name):
+        return textures[os.path.splitext(level["surface_textures"][name])[0]]
+
+    return {
+        "PineNeedles": plant_material("PineNeedles", picture("PineNeedles")),
+        "Maquis": plant_material("Maquis", picture("Maquis")),
+        "GrassTuft": plant_material("GrassTuft", picture("GrassTuft")),
+        "PineBark": solid_material("PineBark", picture("PineBark")),
+        "Flame": flame_material(picture("Flame")),
+        "Smoke": smoke_material(picture("Smoke")),
+        "Ground": ground_material(textures, level["half_size_m"]),
+        "FarGround": far_ground_material(textures["far_photo"], level["far_half_size_m"]),
+    }
+
+
+# --- Models -----------------------------------------------------------------
+
+def import_meshes(level, made_materials):
+    """Import every model as /Game/Lustra/<name> and return {name: StaticMesh}."""
     meshes = {}
-    for name, glb_path in glb_paths.items():
+    for name, slots in level["models"].items():
         import_dir = f"{CONTENT_DIR}/Imported/{name}"
-        for stale in (f"{CONTENT_DIR}/{name}", import_dir):
-            if assets.does_asset_exist(stale):
-                assets.delete_asset(stale)
-            elif assets.does_directory_exist(stale):
-                assets.delete_directory(stale)
-
-        task = unreal.AssetImportTask()
-        task.set_editor_property("filename", glb_path)
-        task.set_editor_property("destination_path", import_dir)
-        task.set_editor_property("automated", True)
-        task.set_editor_property("replace_existing", True)
-        task.set_editor_property("save", True)
-        task.set_editor_property("async_", False)
-        unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
-
+        if assets.does_asset_exist(f"{CONTENT_DIR}/{name}"):
+            assets.delete_asset(f"{CONTENT_DIR}/{name}")
+        if assets.does_directory_exist(import_dir):
+            assets.delete_directory(import_dir)
+        import_file(os.path.join(INPUT_DIR, f"{name}.glb"), import_dir)
         found = [
             path for path in assets.list_assets(import_dir, recursive=True)
             if isinstance(assets.load_asset(path), unreal.StaticMesh)
@@ -60,25 +315,91 @@ def import_meshes():
         path = f"{CONTENT_DIR}/{name}"
         if not assets.rename_asset(found[0], path):
             raise RuntimeError(f"Could not rename {found[0]} to {path}")
+        assets.delete_directory(import_dir)
         mesh = assets.load_asset(path)
-        # The plugin's segmentation camera has trouble with Nanite meshes.
+
         nanite = mesh.get_editor_property("nanite_settings")
         nanite.set_editor_property("enabled", False)
         mesh.set_editor_property("nanite_settings", nanite)
+        build = meshes_editor.get_lod_build_settings(mesh, 0)
+        build.set_editor_property("recompute_normals", False)
+        build.set_editor_property("generate_lightmap_u_vs", False)
+        # The ground's texture coordinates are kilometres, too fine for 16 bits.
+        build.set_editor_property("use_full_precision_u_vs", True)
+        meshes_editor.set_lod_build_settings(mesh, 0, build)
+        if len(mesh.static_materials) != len(slots):
+            raise RuntimeError(f"{name} has {len(mesh.static_materials)} materials, expected {len(slots)}")
+        for index, slot in enumerate(slots):
+            mesh.set_material(index, made_materials[slot])
+        if name in ("SM_LustraSmoke", "SM_LustraFlameTall", "SM_LustraFlameLow"):
+            # Their materials move them, which Unreal doesn't know when it decides what is in view.
+            reach = 9000 if name == "SM_LustraSmoke" else 500
+            mesh.set_editor_property("positive_bounds_extension", unreal.Vector(reach, reach, reach))
+            mesh.set_editor_property("negative_bounds_extension", unreal.Vector(reach, reach, 100))
         assets.save_loaded_asset(mesh)
         meshes[name] = mesh
     return meshes
 
 
-def check_scale(flame):
+def check_scale(meshes):
     """Catch a wrong unit or up axis on import before it skews every measurement."""
-    box = flame.get_bounding_box()
-    width, bottom, top = box.max.y - box.min.y, box.min.z, box.max.z
-    if abs(width - 200 * FLAME_HALF_WIDTH_M) > 5 or abs(bottom) > 2 or abs(top - 84) > 5:
-        raise RuntimeError(f"Flame imported with the wrong size: {width:.1f} cm wide, from {bottom:.1f} to {top:.1f} cm")
+    box = meshes["SM_LustraPine0_LOD0"].get_bounding_box()
+    if not (850 < box.max.z < 1150 and -150 < box.min.z < 0):
+        raise RuntimeError(f"The pine imported with the wrong size: from {box.min.z:.0f} to {box.max.z:.0f} cm")
+    # The tile in row 0, column 7 is the south-east corner: Unreal x (north) is low and y (east) is high.
+    box = meshes["SM_LustraGround_0_7"].get_bounding_box()
+    if abs(box.min.x + 204800) > 10 or abs(box.max.y - 204800) > 10:
+        raise RuntimeError(f"The ground imported the wrong way round: {box}")
 
 
-def build_level(meshes):
+def join_pine_levels(meshes):
+    """Make SM_LustraPine<n> out of its three levels of detail."""
+    pines = {}
+    for name in sorted(n[:-5] for n in meshes if n.endswith("_LOD0")):
+        path = f"{CONTENT_DIR}/{name}"
+        if assets.does_asset_exist(path):
+            assets.delete_asset(path)
+        pine = assets.duplicate_asset(f"{path}_LOD0", path)
+        for lod in (1, 2):
+            if meshes_editor.set_lod_from_static_mesh(pine, lod, meshes[f"{name}_LOD{lod}"], 0, True) < 0:
+                raise RuntimeError(f"Could not add level of detail {lod} to {name}")
+        assets.save_loaded_asset(pine)
+        pines[name] = pine
+    return pines
+
+
+# --- Level ------------------------------------------------------------------
+
+def scatter_plants(level, meshes):
+    world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+    for name, count in level["instances"].items():
+        kind = replace_asset(f"FT_{name[3:]}", unreal.FoliageType_InstancedStaticMesh, None)
+        kind.set_editor_property("mesh", meshes[name])
+        reach = PLANT_RANGE_CM.get(name, PINE_RANGE_CM)
+        kind.set_editor_property("cull_distance", unreal.Int32Interval(min=int(reach * 0.8), max=reach))
+        kind.set_editor_property("cast_shadow", name != "SM_LustraGrass")
+        assets.save_loaded_asset(kind)
+
+        values = array.array("f")
+        with open(os.path.join(INPUT_DIR, f"{name}.instances"), "rb") as f:
+            values.frombytes(f.read())
+        if len(values) != 7 * count:
+            raise RuntimeError(f"{name}.instances is incomplete")
+        batch = []
+        for i in range(0, len(values), 7):
+            east, north, up, yaw_deg, scale_east, scale_north, scale_up = values[i:i + 7]
+            batch.append(unreal.Transform(
+                location=unreal.Vector(north * 100, east * 100, up * 100),
+                rotation=unreal.Rotator(roll=0, pitch=0, yaw=-yaw_deg),
+                scale=unreal.Vector(scale_north, scale_east, scale_up),
+            ))
+            if len(batch) == 20000 or i + 7 == len(values):
+                unreal.InstancedFoliageActor.add_instances(world, kind, batch)
+                batch = []
+        unreal.log(f"Lustra: placed {count} x {name}")
+
+
+def build_level(level, meshes, scorch):
     levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
     if assets.does_asset_exist(LEVEL_PATH):
@@ -90,39 +411,35 @@ def build_level(meshes):
     elif not levels.new_level(LEVEL_PATH):
         raise RuntimeError(f"Could not create {LEVEL_PATH}")
 
-    for index, item in enumerate(biome_layout()):
-        east, north, up = item.position
-        actor = actors.spawn_actor_from_object(
-            meshes[item.asset],
-            unreal.Vector(north * 100, east * 100, up * 100),
-            unreal.Rotator(roll=0, pitch=0, yaw=-math.degrees(item.yaw_rad)),
-        )
-        actor.set_actor_scale3d(unreal.Vector(item.scale, item.scale, item.scale))
-        actor.set_actor_label(f"{item.asset}_{index}")
-        actor.set_folder_path("Ground" if item.asset in ("SM_LustraGrass", "SM_LustraDirt") else "Vegetation")
-
-    # Ground beyond the detailed area, so the horizon isn't black.
-    horizon = actors.spawn_actor_from_object(meshes["SM_LustraGrass"], unreal.Vector(0, 0, -30))
-    horizon.set_actor_scale3d(unreal.Vector(1000, 1000, 1))
-    horizon.set_actor_label("Horizon")
+    for name, mesh in meshes.items():
+        if "Ground" in name:
+            actor = actors.spawn_actor_from_object(mesh, unreal.Vector(0, 0, 0))
+            actor.set_actor_label(name)
+            actor.set_folder_path("Ground")
+    scatter_plants(level, meshes)
 
     def spawn(actor_class, height_cm=0, rotation=unreal.Rotator()):
         return actors.spawn_actor_from_class(actor_class, unreal.Vector(0, 0, height_cm), rotation)
 
     spawn(unreal.PlayerStart, 200)
     # The plugin can only spawn models that the level has already loaded.
-    flame = actors.spawn_actor_from_object(meshes[FLAME_ASSET], unreal.Vector(0, 0, -10000))
-    flame.set_actor_label("FlameAsset")
-    flame.set_actor_hidden_in_game(True)
+    for asset in (meshes["SM_LustraFlameTall"], meshes["SM_LustraFlameLow"], meshes["SM_LustraSmoke"], scorch):
+        actor = actors.spawn_actor_from_object(asset, unreal.Vector(0, 0, -100000))
+        actor.set_actor_label(f"Loaded_{asset.get_name()}")
+        actor.set_actor_hidden_in_game(True)
+
     sun = spawn(unreal.DirectionalLight, 1000, unreal.Rotator(roll=0, pitch=-50, yaw=30))
     sun.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)
     sun.light_component.set_editor_property("atmosphere_sun_light", True)
     # Exposure is fixed (see DefaultEngine.ini); brighter sun clips the flames to white.
     sun.light_component.set_editor_property("intensity", 6.0)
+    sun.light_component.set_editor_property("dynamic_shadow_distance_movable_light", 40000.0)
     spawn(unreal.SkyAtmosphere)
     sky = spawn(unreal.SkyLight, 1000)
     sky.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)
     sky.light_component.set_editor_property("real_time_capture", True)
+    haze = spawn(unreal.ExponentialHeightFog)
+    haze.component.set_editor_property("fog_density", 0.004)
 
     if not levels.save_current_level():
         raise RuntimeError(f"Could not save {LEVEL_PATH}")
@@ -132,9 +449,13 @@ def main():
     if os.path.exists(RESULT_FILE):
         os.remove(RESULT_FILE)
     try:
-        meshes = import_meshes()
-        check_scale(meshes[FLAME_ASSET])
-        build_level(meshes)
+        with open(os.path.join(INPUT_DIR, "level.json"), encoding="utf-8") as f:
+            level = json.load(f)
+        textures = import_textures(level)
+        meshes = import_meshes(level, make_materials(level, textures))
+        check_scale(meshes)
+        meshes.update(join_pine_levels(meshes))
+        build_level(level, meshes, scorch_blueprint())
         result = "OK"
     except Exception:
         result = traceback.format_exc()

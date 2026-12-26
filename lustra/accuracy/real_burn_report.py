@@ -197,30 +197,22 @@ def _area(points) -> float:
     return 0.5 * abs(x @ np.roll(y, -1) - y @ np.roll(x, -1))
 
 
-def grass_length_to_width(wind_10m_ms: float) -> float:
-    """Published length-to-breadth ratio for grass fires, as used in CSIRO Spark.
-
-    https://research.csiro.au/spark/resources/model-library/csiro-grassland-models
-    """
-    kmh = wind_10m_ms * 3.6
-    return 1.1 * kmh ** 0.464 if kmh >= 5.0 else 1.0
-
-
 def outline_forecast(fire, traced: dict, ros: float, stretch=1.0):
     """(overlap, newly burnt area / observed) for one traced fire, through the app's propagation.
 
     Heading comes from the two fronts already seen. ``stretch`` multiplies
     Rothermel's length-to-width ratio: above 1 the fire spreads less to the
-    sides and rear while the head keeps its speed. ``stretch="grass"`` replaces
-    the ratio with the published grass-fire one (see grass_length_to_width).
+    sides and rear while the head keeps its speed. ``stretch="grass"`` is the
+    shape the app now uses for grass fuels.
     """
     early, late = traced["early_front"], traced["late_front"]
     weather = WeatherSnapshot(0.0, 0.0, "", fire.temp, fire.rh, fire.wind10, (traced["heading_deg"] + 180) % 360)
-    shape = compute_spread(get_fuel_model("GR4"), weather, live_herb_moisture_pct=_CURED_HERB_MOISTURE_PCT)
-    ratio = (grass_length_to_width(fire.wind10) if stretch == "grass"
-             else max(1.0, shape.length_to_width_ratio * stretch))
-    spread = replace(shape, rate_of_spread_ms=float(ros), length_to_width_ratio=ratio,
-                     eccentricity=math.sqrt(1.0 - 1.0 / ratio ** 2))
+    shape = compute_spread(get_fuel_model("GR4"), weather, live_herb_moisture_pct=_CURED_HERB_MOISTURE_PCT,
+                           grass_shape=stretch == "grass")
+    if stretch != "grass":
+        ratio = max(1.0, shape.length_to_width_ratio * stretch)
+        shape = replace(shape, length_to_width_ratio=ratio, eccentricity=math.sqrt(1.0 - 1.0 / ratio ** 2))
+    spread = replace(shape, rate_of_spread_ms=float(ros))
     geojson = {"features": [{"properties": {"track_id": 0},
                              "geometry": {"type": "Polygon", "coordinates": [_ring(early)]}}]}
     found = propagate_geojson(geojson, horizons_s=[traced["horizon_s"]], spread_fn=lambda *_: spread)["features"]

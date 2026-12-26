@@ -26,6 +26,15 @@ from lustra.prediction.weather import (
 )
 
 
+def grass_length_to_width_ratio(wind_10m_ms: float) -> float:
+    """Published length-to-breadth ratio for grass fires, as used in CSIRO Spark.
+
+    https://research.csiro.au/spark/resources/model-library/csiro-grassland-models
+    """
+    kmh = wind_10m_ms * 3.6
+    return 1.1 * kmh ** 0.464 if kmh >= 5.0 else 1.0
+
+
 @dataclass(frozen=True)
 class SpreadResult:
     rate_of_spread_ms: float
@@ -55,7 +64,15 @@ def compute_spread(
     moisture_10hr_pct: Optional[float] = None,
     moisture_100hr_pct: Optional[float] = None,
     surface_lw_ratio_model: str = "behave",
+    grass_shape: bool = True,
 ) -> SpreadResult:
+    """Rothermel head-fire spread.
+
+    With ``grass_shape``, grass fuels take their length-to-width ratio from
+    :func:`grass_length_to_width_ratio` when it is longer than Rothermel's.
+    Rothermel's own ratio spread real grass fires too far sideways and
+    backwards (see lustra/accuracy/real_burn_report.py).
+    """
     if not fuel.is_burnable:
         return SpreadResult.zero()
 
@@ -94,13 +111,21 @@ def compute_spread(
     direction_x, direction_y, _ = max_behavior["max_spread_direction"]
     bearing_deg = float("nan") if ros_m_per_min <= 0.0 else (math.degrees(math.atan2(direction_x, direction_y))) % 360.0
 
+    length_to_width = float(max_behavior["length_to_width_ratio"])
+    eccentricity = float(max_behavior["eccentricity"])
+    if grass_shape and fuel.is_grass:
+        grass_ratio = grass_length_to_width_ratio(weather.wind_speed_10m_ms)
+        if grass_ratio > length_to_width:
+            length_to_width = grass_ratio
+            eccentricity = math.sqrt(1.0 - 1.0 / grass_ratio ** 2)
+
     return SpreadResult(
         rate_of_spread_ms=ros_m_per_min / 60.0,
         direction_of_max_spread_deg=bearing_deg,
         fireline_intensity_kw_per_m=float(max_behavior["max_fireline_intensity"]),
         flame_length_m=float(max_behavior["max_flame_length"]),
-        length_to_width_ratio=float(max_behavior["length_to_width_ratio"]),
-        eccentricity=float(max_behavior["eccentricity"]),
+        length_to_width_ratio=length_to_width,
+        eccentricity=eccentricity,
         midflame_wind_ms=midflame_ms,
         one_hour_fuel_moisture_pct=one_hr_pct,
     )

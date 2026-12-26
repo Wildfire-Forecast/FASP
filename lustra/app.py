@@ -13,7 +13,7 @@ import pybullet_data
 
 from .accuracy.ground_truth import FIRE_SPAWN_SPECS
 from .config import get_project_paths
-from .prediction import PredictionEngine
+from .prediction import PredictionEngine, SpreadObserver
 from .visualization import draw_topdown_map
 from .vision.camera import get_camera_image, get_parallel_stereo_views
 from .vision.fire_tracker import FireTracker
@@ -150,6 +150,7 @@ class LustraApp:
             pass
 
         self.prediction_engine = PredictionEngine()
+        self.spread_observer = SpreadObserver()
         self.prediction_horizons_min = (15.0, 30.0, 60.0)
         self._prediction_interval_s = 15.0
         self._last_prediction_at = 0.0
@@ -825,6 +826,7 @@ class LustraApp:
         # and drop the previous location's predicted polygons / weather so
         # the GUI doesn't show stale data while the new tick is in flight.
         self._last_prediction_at = 0.0
+        self.spread_observer.reset()
         with self._prediction_lock:
             self._latest_prediction_geojson = {"type": "FeatureCollection", "features": []}
             self._latest_weather_block = None
@@ -848,6 +850,8 @@ class LustraApp:
         fire_geojson = self.fire_tracker.to_geojson(timestamp_s)
         dry_geojson = self.dry_tracker.to_geojson(timestamp_s)
 
+        footprint = [self.fire_tracker.world_xy_to_lonlat(xy) for xy in (footprint_xy or [])]
+        self.spread_observer.add(fire_geojson, footprint, timestamp_s)
         self._maybe_kick_prediction(fire_geojson, dry_geojson, timestamp_s)
         with self._prediction_lock:
             predicted_geojson = self._latest_prediction_geojson
@@ -881,17 +885,18 @@ class LustraApp:
         dry_snapshot = {"type": "FeatureCollection", "features": list(dry_geojson.get("features", []))}
         self._prediction_thread = threading.Thread(
             target=self._run_prediction,
-            args=(fire_snapshot, dry_snapshot),
+            args=(fire_snapshot, dry_snapshot, self.spread_observer.freeze()),
             daemon=True,
         )
         self._prediction_thread.start()
 
-    def _run_prediction(self, fire_geojson, dry_geojson):
+    def _run_prediction(self, fire_geojson, dry_geojson, observer):
         try:
             predicted = self.prediction_engine.predict(
                 fire_geojson,
                 horizons_min=self.prediction_horizons_min,
                 dry_geojson=dry_geojson if dry_geojson.get("features") else None,
+                observer=observer,
             )
             fuel, weather, _terrain, spread = self.prediction_engine.diagnose(self.map_origin_lat, self.map_origin_lon)
             weather_block = {

@@ -45,6 +45,10 @@ class FuelModel:
         return self.total_load_t_per_ac > 0.0 and self.fuel_bed_depth_ft > 0.0
 
     @property
+    def is_grass(self) -> bool:
+        return self.code.startswith("GR")
+
+    @property
     def total_load_t_per_ac(self) -> float:
         return (
             self.load_1hr_t_per_ac + self.load_10hr_t_per_ac + self.load_100hr_t_per_ac

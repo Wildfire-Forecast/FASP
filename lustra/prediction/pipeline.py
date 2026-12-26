@@ -8,10 +8,12 @@ polygons drive a heavier fuel model inside their footprint.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from lustra.prediction.fuel_model import FuelModel, classify_drone_class, get_fuel_model
+from lustra.prediction.observed_speed import SpreadObserver, point_in_ring
 from lustra.prediction.propagation import (
     PropagationConfig, SpreadFn, propagate_geojson,
 )
@@ -25,22 +27,6 @@ FuelClassifier = Callable[[float, float], FuelModel]
 
 def _default_fuel_classifier(_lat: float, _lon: float) -> FuelModel:
     return classify_drone_class("default")
-
-
-def _point_in_ring(lon: float, lat: float, ring_lonlat: Sequence[Sequence[float]]) -> bool:
-    """Ray-casting point-in-polygon for a single ring."""
-    inside = False
-    n = len(ring_lonlat)
-    j = n - 1
-    for i in range(n):
-        xi, yi = ring_lonlat[i][0], ring_lonlat[i][1]
-        xj, yj = ring_lonlat[j][0], ring_lonlat[j][1]
-        if (yi > lat) != (yj > lat):
-            x_cross = (xj - xi) * (lat - yi) / (yj - yi + 1e-12) + xi
-            if lon < x_cross:
-                inside = not inside
-        j = i
-    return inside
 
 
 def build_dry_zone_fuel_classifier(
@@ -70,7 +56,7 @@ def build_dry_zone_fuel_classifier(
 
     def _fn(latitude: float, longitude: float) -> FuelModel:
         for ring in rings:
-            if _point_in_ring(longitude, latitude, ring):
+            if point_in_ring(longitude, latitude, ring):
                 return inside_fuel
         return outside_fuel
 
@@ -100,7 +86,16 @@ class PredictionEngine:
         *,
         horizons_min: Sequence[float] = (15.0, 30.0, 60.0),
         dry_geojson: Optional[Dict] = None,
+        observer: Optional[SpreadObserver] = None,
     ) -> Dict:
+        """Forecast perimeters for every fire polygon.
+
+        With an ``observer``, a fire whose head has been seen advancing is
+        forecast at that observed speed: Rothermel's rates are scaled by
+        observed / predicted at the head. Fires without a usable observation
+        keep Rothermel's own speed. Each forecast's ``speed_factor`` property
+        says which happened (1.0 means uncorrected).
+        """
         horizons_s = [float(h) * 60.0 for h in horizons_min if h > 0]
         if not horizons_s or not fire_geojson.get("features"):
             return {"type": "FeatureCollection", "features": []}
@@ -109,10 +104,40 @@ class PredictionEngine:
         if dry_geojson is not None and dry_geojson.get("features"):
             classifier = build_dry_zone_fuel_classifier(dry_geojson)
         spread_fn = self._build_spread_fn(classifier)
-        return propagate_geojson(
-            fire_geojson, horizons_s=horizons_s, spread_fn=spread_fn,
-            config=self.propagation_config, method="huygens",
-        )
+        features = []
+        for feature in fire_geojson["features"]:
+            factor = self._observed_factor(feature, spread_fn, observer) if observer is not None else 1.0
+
+            def scaled_fn(lat: float, lon: float, k: float = factor) -> SpreadResult:
+                s = spread_fn(lat, lon)
+                return replace(s, rate_of_spread_ms=s.rate_of_spread_ms * k)
+
+            found = propagate_geojson(
+                {"features": [feature]}, horizons_s=horizons_s, spread_fn=scaled_fn,
+                config=self.propagation_config, method="huygens",
+            )["features"]
+            for f in found:
+                f["properties"]["speed_factor"] = round(factor, 3)
+            features.extend(found)
+        return {"type": "FeatureCollection", "features": features}
+
+    @staticmethod
+    def _observed_factor(feature: Dict, spread_fn: SpreadFn, observer: SpreadObserver) -> float:
+        """Observed head speed over Rothermel's, or 1.0 when there is nothing to compare."""
+        geometry = feature.get("geometry") or {}
+        if geometry.get("type") != "Polygon" or not geometry.get("coordinates"):
+            return 1.0
+        ring = geometry["coordinates"][0]
+        lon, lat = ring[0][0], ring[0][1]
+        heading = spread_fn(lat, lon).direction_of_max_spread_deg
+        if not math.isfinite(heading):
+            return 1.0
+        east = math.sin(math.radians(heading)) * math.cos(math.radians(lat))
+        north = math.cos(math.radians(heading))
+        head = max(ring, key=lambda p: p[0] * east + p[1] * north)
+        predicted = spread_fn(head[1], head[0]).rate_of_spread_ms
+        observed = observer.head_speed_ms(int(feature.get("properties", {}).get("track_id", 0)), heading)
+        return observed / predicted if observed is not None and predicted > 0.0 else 1.0
 
     def diagnose(self, latitude: float, longitude: float) -> Tuple[FuelModel, WeatherSnapshot, Optional[TerrainSample], SpreadResult]:
         fuel = self.fuel_classifier(latitude, longitude)

@@ -35,6 +35,14 @@ materials = unreal.MaterialEditingLibrary
 meshes_editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
 
 
+def struct(struct_class, **properties):
+    """Many of Unreal's structs can't be filled in by their constructor."""
+    made = struct_class()
+    for name, value in properties.items():
+        made.set_editor_property(name, value)
+    return made
+
+
 def replace_asset(name, asset_class, factory):
     path = f"{CONTENT_DIR}/{name}"
     if assets.does_asset_exist(path):
@@ -112,7 +120,7 @@ class MaterialBuilder:
         node = self.node(
             unreal.MaterialExpressionCustom, code=code,
             output_type=getattr(unreal.CustomMaterialOutputType, f"CMOT_FLOAT{channels}"),
-            inputs=[unreal.CustomInput(input_name=name) for name in inputs],
+            inputs=[struct(unreal.CustomInput, input_name=name) for name in inputs],
         )
         for name, source in inputs.items():
             self.link(source, node, name)
@@ -240,8 +248,8 @@ def scorch_blueprint():
     blueprint = replace_asset("BP_LustraScorch", unreal.Blueprint, factory)
     subobjects = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
     root = subobjects.k2_gather_subobject_data_for_blueprint(blueprint)[0]
-    handle, reason = subobjects.add_new_subobject(unreal.AddNewSubobjectParams(
-        parent_handle=root, new_class=unreal.DecalComponent, blueprint_context=blueprint))
+    handle, reason = subobjects.add_new_subobject(struct(
+        unreal.AddNewSubobjectParams, parent_handle=root, new_class=unreal.DecalComponent, blueprint_context=blueprint))
     library = unreal.SubobjectDataBlueprintFunctionLibrary
     decal = library.get_object(library.get_data(handle))
     if not isinstance(decal, unreal.DecalComponent):
@@ -376,7 +384,7 @@ def scatter_plants(level, meshes):
         kind = replace_asset(f"FT_{name[3:]}", unreal.FoliageType_InstancedStaticMesh, None)
         kind.set_editor_property("mesh", meshes[name])
         reach = PLANT_RANGE_CM.get(name, PINE_RANGE_CM)
-        kind.set_editor_property("cull_distance", unreal.Int32Interval(min=int(reach * 0.8), max=reach))
+        kind.set_editor_property("cull_distance", struct(unreal.Int32Interval, min=int(reach * 0.8), max=reach))
         kind.set_editor_property("cast_shadow", name != "SM_LustraGrass")
         assets.save_loaded_asset(kind)
 
@@ -452,10 +460,11 @@ def main():
         with open(os.path.join(INPUT_DIR, "level.json"), encoding="utf-8") as f:
             level = json.load(f)
         textures = import_textures(level)
-        meshes = import_meshes(level, make_materials(level, textures))
+        made_materials, scorch = make_materials(level, textures), scorch_blueprint()
+        meshes = import_meshes(level, made_materials)
         check_scale(meshes)
         meshes.update(join_pine_levels(meshes))
-        build_level(level, meshes, scorch_blueprint())
+        build_level(level, meshes, scorch)
         result = "OK"
     except Exception:
         result = traceback.format_exc()

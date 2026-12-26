@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import cos, radians
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -239,6 +239,12 @@ class FireTracker:
 
     def world_xy_to_lonlat(self, xy: Tuple[float, float]) -> List[float]:
         return self._world_to_lonlat(xy)
+
+    def lonlat_converter(self) -> Callable[[Sequence[float]], Tuple[float, float]]:
+        """Inverse of world_xy_to_lonlat, fixed to the current map origin even if the map is moved later."""
+        lat0, lon0 = self.origin_lat, self.origin_lon
+        per_lat, per_lon = self._meters_per_deg_lat, self._meters_per_deg_lon
+        return lambda lonlat: ((lonlat[0] - lon0) * per_lon, (lonlat[1] - lat0) * per_lat)
 
     def get_active_tracks(
         self,

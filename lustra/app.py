@@ -9,6 +9,7 @@ from collections import deque
 import cv2
 import numpy as np
 
+from .accuracy.forecast_log import append_forecast
 from .accuracy.ground_truth import FIRE_SPAWN_SPECS
 from .config import get_project_paths
 from .prediction import PredictionEngine, SpreadObserver
@@ -26,7 +27,8 @@ os.environ["KMP_WARNINGS"] = "0"
 
 class LustraApp:
     def __init__(self, verbose=False, drone_height_m=18.0, origin_lat=38.3700, origin_lon=27.2050,
-                 sim_host="127.0.0.1", seed=0, spreading=True, wind_speed_ms=4.0, wind_from_deg=270.0):
+                 sim_host="127.0.0.1", seed=0, spreading=True, wind_speed_ms=4.0, wind_from_deg=270.0,
+                 forecast_minutes=(15.0, 30.0, 60.0)):
         print("[startup] Initializing Lustra app...", flush=True)
         self.verbose = bool(verbose)
         self.drone_height_m = float(drone_height_m)
@@ -93,6 +95,7 @@ class LustraApp:
         self.detection_visibility_px_threshold = 25
         self.tracking_accuracy_csv = os.path.join(self.paths.captured_images_dir, "tracking_accuracy_log.csv")
         self.true_outlines_jsonl = os.path.join(self.paths.captured_images_dir, "true_fire_outlines.jsonl")
+        self.forecasts_jsonl = os.path.join(self.paths.captured_images_dir, "fire_forecasts.jsonl")
         self.current_left_eye = self.base_eye_pos.copy()
         self.current_left_target = self.cam_target.copy()
         self.current_left_depth_m = None
@@ -165,7 +168,7 @@ class LustraApp:
             ) if spreading else None
         )
         self.spread_observer = SpreadObserver()
-        self.prediction_horizons_min = (15.0, 30.0, 60.0)
+        self.prediction_horizons_min = tuple(float(m) for m in forecast_minutes)
         self._prediction_interval_s = 15.0
         self._last_prediction_at = 0.0
         self._latest_prediction_geojson = {"type": "FeatureCollection", "features": []}
@@ -285,6 +288,7 @@ class LustraApp:
         print(f"Clicked-point depth comparisons are logged to: {self.depth_compare_csv}")
         print(f"Detection accuracy (vs sim ground truth) is logged to: {self.detection_accuracy_csv}")
         print(f"True fire outlines over time are logged to: {self.true_outlines_jsonl}")
+        print(f"Forecasts are logged to: {self.forecasts_jsonl}")
         print(f"Tracking accuracy (vs sim ground truth) is logged to: {self.tracking_accuracy_csv}")
 
     def _init_depth_compare_csv(self):
@@ -874,12 +878,13 @@ class LustraApp:
         dry_snapshot = {"type": "FeatureCollection", "features": list(dry_geojson.get("features", []))}
         self._prediction_thread = threading.Thread(
             target=self._run_prediction,
-            args=(fire_snapshot, dry_snapshot, self.spread_observer.freeze()),
+            args=(fire_snapshot, dry_snapshot, self.spread_observer.freeze(), timestamp_s,
+                  self.fire_tracker.lonlat_converter()),
             daemon=True,
         )
         self._prediction_thread.start()
 
-    def _run_prediction(self, fire_geojson, dry_geojson, observer):
+    def _run_prediction(self, fire_geojson, dry_geojson, observer, timestamp_s, lonlat_to_xy):
         try:
             predicted = self.prediction_engine.predict(
                 fire_geojson,
@@ -887,6 +892,7 @@ class LustraApp:
                 dry_geojson=dry_geojson if dry_geojson.get("features") else None,
                 observer=observer,
             )
+            append_forecast(self.forecasts_jsonl, timestamp_s, fire_geojson, predicted, lonlat_to_xy)
             fuel, weather, _terrain, spread = self.prediction_engine.diagnose(self.map_origin_lat, self.map_origin_lon)
             weather_block = {
                 "temperature_c": float(weather.temperature_c),

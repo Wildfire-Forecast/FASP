@@ -45,6 +45,34 @@ def test_ignores_growth_that_was_out_of_view():
     assert observer.head_speed_ms(1, 90.0) is None
 
 
+def box(right, half_width):
+    ring = lonlat([(-20, -half_width), (right, -half_width), (right, half_width), (-20, half_width), (-20, -half_width)])
+    return fires({"type": "Feature", "properties": {"track_id": 1}, "geometry": {"type": "Polygon", "coordinates": [ring]}})
+
+
+@pytest.mark.parametrize("bottom, top", [(-40, 300), (-300, 40), (-40, 40)])
+def test_measures_a_wide_front_whose_corners_were_out_of_view(bottom, top):
+    # 100 m wide, so at least one end of the leading edge lies outside the earlier view.
+    view = [(-300, bottom), (300, bottom), (300, top), (-300, top)]
+    observer = observe((0, box(0, 50), view), (30, box(30, 50), EVERYTHING))
+    assert observer.head_speed_ms(1, 90.0) == pytest.approx(1.0, rel=1e-3)
+
+
+def test_wide_front_needs_part_of_its_leading_edge_in_view():
+    # The view held one flank but stopped 10 m short of today's leading edge.
+    behind = [(-300, -300), (20, -300), (20, 300), (-300, 300)]
+    observer = observe((0, box(0, 50), behind), (30, box(30, 50), EVERYTHING))
+    assert observer.head_speed_ms(1, 90.0) is None
+
+
+def test_wide_front_partly_merged_with_another_known_fire():
+    # Another fire was already burning where the lower part of the front stands now.
+    other = fire(40, left=25, track_id=2)
+    before = fires(*box(0, 50)["features"], other)
+    observer = observe((0, before, EVERYTHING), (30, box(39, 50), EVERYTHING))
+    assert observer.head_speed_ms(1, 90.0) is None
+
+
 def test_ignores_merging_with_another_known_fire():
     before = fires(fire(0), fire(40, left=25, track_id=2))
     observer = observe((0, before, EVERYTHING), (30, fires(fire(39)), EVERYTHING))

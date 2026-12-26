@@ -653,7 +653,7 @@ class LustraApp:
 
         return np.hstack([debug_left, v_spacer, right_column])
 
-    def compute_camera_footprint(self):
+    def compute_camera_footprint(self, max_range_m=45.0):
         """Project the four image corners onto the ground plane, clipped to
         the detector's trusted horizon.
 
@@ -679,9 +679,9 @@ class LustraApp:
         eye_pos = self.current_left_eye
         target_pos = self.current_left_target
         # Matches the bbox-derived ranges seen in real fire detections
-        # (~40 m at default 18 m altitude); the 45 m absolute cap prevents
-        # high-altitude flights from re-expanding the over-decay zone.
-        max_xy = min(2.5 * max(float(self.drone_height_m), 1.0), 45.0)
+        # (~40 m at default 18 m altitude); the default 45 m absolute cap
+        # prevents high-altitude flights from re-expanding the over-decay zone.
+        max_xy = min(2.5 * max(float(self.drone_height_m), 1.0), max_range_m)
         pts: list = []
         natural = 0
         for (u, v) in corners_img:
@@ -825,7 +825,7 @@ class LustraApp:
             self._latest_weather_block = None
         print(f"[origin] relocated to {cmd.get('name', '?')} ({lat:.4f}, {lon:.4f})", flush=True)
 
-    def update_fire_map(self, fire_polygons, dry_polygons, footprint_xy, frame_weight, timestamp_s):
+    def update_fire_map(self, fire_polygons, dry_polygons, footprint_xy, frame_weight, timestamp_s, view_xy):
         self._apply_origin_command()
         self.fire_tracker.update(fire_polygons, timestamp_s)
         self.dry_tracker.update(dry_polygons, timestamp_s)
@@ -843,8 +843,8 @@ class LustraApp:
         fire_geojson = self.fire_tracker.to_geojson(timestamp_s)
         dry_geojson = self.dry_tracker.to_geojson(timestamp_s)
 
-        footprint = [self.fire_tracker.world_xy_to_lonlat(xy) for xy in (footprint_xy or [])]
-        self.spread_observer.add(fire_geojson, footprint, timestamp_s)
+        view = [self.fire_tracker.world_xy_to_lonlat(xy) for xy in (view_xy or [])]
+        self.spread_observer.add(fire_geojson, view, timestamp_s)
         self._maybe_kick_prediction(fire_geojson, dry_geojson, timestamp_s)
         with self._prediction_lock:
             predicted_geojson = self._latest_prediction_geojson
@@ -1173,12 +1173,16 @@ class LustraApp:
 
             footprint_xy, footprint_reliability = self.compute_camera_footprint()
             frame_weight = float(footprint_reliability) * float(valid_ratio)
+            # Fires are detected and mapped beyond the decay cap, so the spread
+            # observer needs the whole view to tell new fire from newly seen fire.
+            view_xy, _ = self.compute_camera_footprint(max_range_m=math.inf)
             self.update_fire_map(
                 fire_polygons,
                 dry_polygons,
                 footprint_xy,
                 frame_weight,
                 time.time(),
+                view_xy,
             )
 
             if self.verbose:

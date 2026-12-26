@@ -26,6 +26,11 @@ if __name__ == "__main__":
         default=27.2050,
         help="Real-world longitude that the simulator origin maps to (default: DEÜ Tınaztepe, Buca/İzmir).",
     )
+    parser.add_argument("--sim-host", default="127.0.0.1", help="Address of the computer running the Unreal level.")
+    parser.add_argument("--seed", type=int, default=0, help="Seed for the fires.")
+    parser.add_argument("--static-fires", action="store_true", help="Fires that don't spread, as in the PyBullet version.")
+    parser.add_argument("--wind-speed", type=float, default=4.0, help="Wind driving the spreading fires, 10 m, m/s.")
+    parser.add_argument("--wind-from", type=float, default=270.0, help="Compass direction the wind blows from.")
     args = parser.parse_args()
 
     print("[boot] Starting app...", flush=True)
@@ -34,4 +39,9 @@ if __name__ == "__main__":
         drone_height_m=args.drone_height_m,
         origin_lat=args.origin_lat,
         origin_lon=args.origin_lon,
+        sim_host=args.sim_host,
+        seed=args.seed,
+        spreading=not args.static_fires,
+        wind_speed_ms=args.wind_speed,
+        wind_from_deg=args.wind_from,
     ).run()

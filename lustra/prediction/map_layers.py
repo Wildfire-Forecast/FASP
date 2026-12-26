@@ -31,6 +31,8 @@ class _Raster:
         self._transform = transform
         self._data = rasterio.open(path)
         self._geographic = self._data.crs is None or self._data.crs.is_geographic
+        self._to_cell = ~self._data.transform
+        self._height, self._width, self._nodata = self._data.height, self._data.width, self._data.nodata
         self._blocks: Dict[Tuple[int, int], np.ndarray] = {}
 
     def value(self, latitude: float, longitude: float) -> Optional[float]:
@@ -39,19 +41,20 @@ class _Raster:
         if not self._geographic:
             xs, ys = self._transform("EPSG:4326", self._data.crs, [longitude], [latitude])
             x, y = xs[0], ys[0]
-        row, col = self._data.index(x, y)
-        if not (0 <= row < self._data.height and 0 <= col < self._data.width):
+        col_f, row_f = self._to_cell * (x, y)
+        row, col = math.floor(row_f), math.floor(col_f)
+        if not (0 <= row < self._height and 0 <= col < self._width):
             return None
         key = (row // _BLOCK, col // _BLOCK)
         block = self._blocks.get(key)
         if block is None:
             block = self._data.read(1, window=self._window(
                 key[1] * _BLOCK, key[0] * _BLOCK,
-                min(_BLOCK, self._data.width - key[1] * _BLOCK),
-                min(_BLOCK, self._data.height - key[0] * _BLOCK)))
+                min(_BLOCK, self._width - key[1] * _BLOCK),
+                min(_BLOCK, self._height - key[0] * _BLOCK)))
             self._blocks[key] = block
         value = float(block[row % _BLOCK, col % _BLOCK])
-        return None if math.isnan(value) or value == self._data.nodata else value
+        return None if math.isnan(value) or value == self._nodata else value
 
 
 class RasterFuelMap:

@@ -95,8 +95,11 @@ class UnrealSim:
                 )
             self._flames_spawned += 1
         fire_id = FIRST_FIRE_SEGMENTATION_ID + fire_index
-        if flames and not self.client.simSetSegmentationObjectID(f"{prefix}.*", fire_id, True):
-            raise SimulatorError(f"Unreal has no segmentation objects named {prefix}*.")
+        # The plugin names segmentation objects <mesh>_<component>_<object>_<number>.
+        # Spell out the start: the mesh name itself contains "LustraFire_0_".
+        pattern = f"{FLAME_ASSET}_[0-9]+_{prefix}.*"
+        if flames and not self.client.simSetSegmentationObjectID(pattern, fire_id, True):
+            raise SimulatorError(f"Unreal has no segmentation objects matching {pattern}")
         self._fire_colors[fire_id] = _pack_rgb(self._color_map[fire_id])
         return fire_id
 

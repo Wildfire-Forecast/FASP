@@ -104,11 +104,12 @@ def test_stereo_depth_matches_true_depth(sim):
     assert np.nanmedian(error) < 1.0
 
 
-def test_fires_keep_separate_ids_as_they_grow(sim):
-    first = sim.add_flames(1, [Flame((-5.0, 30.0, 0.0), 0.0, 5.0)])
-    other = sim.add_flames(10, [Flame((5.0, 30.0, 0.0), 0.0, 5.0)])
+@pytest.mark.parametrize("first_index, other_index", [(1, 10), (0, 5)])
+def test_fires_keep_separate_ids_as_they_grow(sim, first_index, other_index):
+    first = sim.add_flames(first_index, [Flame((-5.0, 30.0, 0.0), 0.0, 5.0)])
+    other = sim.add_flames(other_index, [Flame((5.0, 30.0, 0.0), 0.0, 5.0)])
     before = sim.capture((0.0, 0.0, 15.0), (0.0, 30.0, 0.0)).left_fire_ids
-    assert sim.add_flames(1, [Flame((-9.0, 30.0, 0.0), 0.0, 5.0)]) == first
+    assert sim.add_flames(first_index, [Flame((-9.0, 30.0, 0.0), 0.0, 5.0)]) == first
     after = sim.capture((0.0, 0.0, 15.0), (0.0, 30.0, 0.0)).left_fire_ids
     assert (after == first).sum() > 1.5 * (before == first).sum()
     assert (after == other).sum() == (before == other).sum() > 0

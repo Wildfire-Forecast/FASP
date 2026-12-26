@@ -72,7 +72,11 @@ class FakeUnreal:
 
     def simSetSegmentationObjectID(self, pattern, object_id, is_regex):
         assert is_regex
-        found = [o for name, o in self.objects.items() if re.fullmatch(pattern, name, re.IGNORECASE)]
+        # Segmentation names are <mesh>_<component>_<object>_<number>.
+        found = [
+            o for name, o in self.objects.items()
+            if re.fullmatch(pattern, f"SM_LustraFire_0_{name}_73517", re.IGNORECASE)
+        ]
         for o in found:
             o[2] = object_id
         return bool(found)

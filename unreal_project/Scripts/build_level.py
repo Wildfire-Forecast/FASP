@@ -101,6 +101,11 @@ def build_level(meshes):
         actor.set_actor_label(f"{item.asset}_{index}")
         actor.set_folder_path("Ground" if item.asset in ("SM_LustraGrass", "SM_LustraDirt") else "Vegetation")
 
+    # Ground beyond the detailed area, so the horizon isn't black.
+    horizon = actors.spawn_actor_from_object(meshes["SM_LustraGrass"], unreal.Vector(0, 0, -30))
+    horizon.set_actor_scale3d(unreal.Vector(1000, 1000, 1))
+    horizon.set_actor_label("Horizon")
+
     def spawn(actor_class, height_cm=0, rotation=unreal.Rotator()):
         return actors.spawn_actor_from_class(actor_class, unreal.Vector(0, 0, height_cm), rotation)
 
@@ -112,6 +117,8 @@ def build_level(meshes):
     sun = spawn(unreal.DirectionalLight, 1000, unreal.Rotator(roll=0, pitch=-50, yaw=30))
     sun.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)
     sun.light_component.set_editor_property("atmosphere_sun_light", True)
+    # Exposure is fixed (see DefaultEngine.ini); brighter sun clips the flames to white.
+    sun.light_component.set_editor_property("intensity", 6.0)
     spawn(unreal.SkyAtmosphere)
     sky = spawn(unreal.SkyLight, 1000)
     sky.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)

@@ -88,6 +88,10 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
                     f"{pixels} fire pixels, flames reach {farthest:.1f} m from the centre "
                     f"(limit {spec.radius_m:.1f}), median stereo error {stereo_text}"
                 )
+            # The camera looks down on ground that stretches to the horizon.
+            holes = float(np.isinf(frame.left_depth_m[camera.height // 2:]).mean())
+            if holes > 0:
+                ok, detail = False, f"{detail}, but {holes:.1%} of the ground is missing"
             all_ok &= ok
             print(f"{'PASS' if ok else 'FAIL'}  {spec.name} from {distance:.0f} m: {detail}")
 

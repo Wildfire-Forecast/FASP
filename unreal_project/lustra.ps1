@@ -11,6 +11,9 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
+# pip stops with an error if a folder on the search path is on a locked drive.
+$env:PATH = (($env:PATH -split ";") | Where-Object { $_ -and (Test-Path $_ -ErrorAction SilentlyContinue) }) -join ";"
+
 $RepoRoot = Split-Path $PSScriptRoot
 $Project = Join-Path $PSScriptRoot "LustraSim.uproject"
 $Saved = Join-Path $PSScriptRoot "Saved"

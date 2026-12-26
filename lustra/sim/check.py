@@ -52,7 +52,7 @@ def looks_like_flame(bgr: np.ndarray) -> np.ndarray:
 
 def check_ground(sim: UnrealSim, terrain: Terrain, output_dir: str) -> bool:
     """Compare Unreal's ground with the map's, looking down at places spread over it."""
-    all_ok = True
+    all_ok, views = True, []
     for i, (x, y) in enumerate(GROUND_CHECKS_XY):
         ground = terrain.height(x, y)
         eye, target = np.array([x, y, ground + 80.0]), np.array([x, y, ground])
@@ -69,7 +69,10 @@ def check_ground(sim: UnrealSim, terrain: Terrain, output_dir: str) -> bool:
         all_ok &= ok
         print(f"{'PASS' if ok else 'FAIL'}  ground at ({x:.0f}, {y:.0f}): {on_ground:.0%} of the view is bare ground at "
               f"the right height, {below:.1%} is below it, plants up to {np.percentile(above[found], 99.9):.0f} m")
-        cv2.imwrite(os.path.join(output_dir, f"ground_{i}.png"), frame.left_bgr)
+        # A level view as well, to see whether the forest looks right.
+        across = sim.capture(np.array([x, y, ground + 45.0]), np.array([x + 150.0, y, ground + 10.0]))
+        views.append(np.vstack([frame.left_bgr, across.left_bgr]))
+    cv2.imwrite(os.path.join(output_dir, "ground.jpg"), np.hstack(views))
     return all_ok
 
 
@@ -92,7 +95,7 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
 
     stereo = StereoProcessor((camera.width / 2.0) / np.tan(np.deg2rad(camera.fov_deg) / 2.0), camera.baseline_m)
     target = np.array([*center, terrain.height(*center)])
-    frame_times = []
+    frame_times, views = [], []
     for distance in VIEW_DISTANCES_M:
         for name, direction in (("west", (-0.77, 0.0)), ("south", (0.0, -0.77))):
             # 40 degrees above the horizon.
@@ -121,6 +124,8 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
             overlay[labelled] = (255, 0, 255)
             cv2.imwrite(os.path.join(output_dir, f"fire_{distance:.0f}m_{name}.png"),
                         np.hstack([frame.left_bgr, frame.right_bgr, overlay]))
+            views.append(np.vstack([frame.left_bgr, overlay]))
+    cv2.imwrite(os.path.join(output_dir, "fires.jpg"), np.hstack(views))
 
     sim.clear_fires()
     print(f"Median capture time: {np.median(frame_times) * 1000:.0f} ms. Images: {output_dir}")

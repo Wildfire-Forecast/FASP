@@ -29,6 +29,9 @@ powershell -ExecutionPolicy Bypass -File .\lustra.ps1 run     # start Lustra
 powershell -ExecutionPolicy Bypass -File .\lustra.ps1 build   # build the level again after a change
 ```
 
+Without git, `lustra.ps1 update` fetches the latest code (add a branch name for
+another branch than `main`).
+
 Fires spread with the wind by default. `python main.py --help` lists the options
 for wind, seed and fires that stay put. The true outlines are logged to
 `captured_images/true_fire_outlines.jsonl`.

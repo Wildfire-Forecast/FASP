@@ -105,6 +105,10 @@ def build_level(meshes):
         return actors.spawn_actor_from_class(actor_class, unreal.Vector(0, 0, height_cm), rotation)
 
     spawn(unreal.PlayerStart, 200)
+    # The plugin can only spawn models that the level has already loaded.
+    flame = actors.spawn_actor_from_object(meshes[FLAME_ASSET], unreal.Vector(0, 0, -10000))
+    flame.set_actor_label("FlameAsset")
+    flame.set_actor_hidden_in_game(True)
     sun = spawn(unreal.DirectionalLight, 1000, unreal.Rotator(roll=0, pitch=-50, yaw=30))
     sun.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)
     sun.light_component.set_editor_property("atmosphere_sun_light", True)
@@ -130,7 +134,7 @@ def main():
         unreal.log_error(result)
     with open(RESULT_FILE, "w", encoding="utf-8") as f:
         f.write(result)
-    unreal.SystemLibrary.quit_editor()
+    # The editor closes by itself after -ExecutePythonScript; quitting here too crashes it.
 
 
 main()

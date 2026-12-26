@@ -100,7 +100,7 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw "Could not create .venv. Is Python 3 installed?" }
             }
             Invoke-Python -m pip install -r requirements.txt
-            Invoke-Python -m lustra.sim.config $Settings
+            Invoke-Python -W ignore::RuntimeWarning -m lustra.sim.config $Settings
 
             Write-Host "Building the level in Unreal. The editor opens and closes by itself."
             $result = Join-Path $Saved "lustra_build_result.txt"

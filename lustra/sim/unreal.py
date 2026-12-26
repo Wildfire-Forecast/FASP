@@ -64,7 +64,10 @@ class UnrealSim:
     def _measure_ground(self) -> float:
         """Plugin-frame z of the ground at the world origin, from a downward depth image."""
         self.ground_down_m = 0.0
-        depth = self.capture((0.0, 0.0, GROUND_PROBE_HEIGHT_M), (0.0, 0.0, 0.0)).left_depth_m
+        above, origin = (0.0, 0.0, GROUND_PROBE_HEIGHT_M), (0.0, 0.0, 0.0)
+        # The plugin's first image of each type after the level starts is garbage.
+        self.capture(above, origin)
+        depth = self.capture(above, origin).left_depth_m
         cy, cx = depth.shape[0] // 2, depth.shape[1] // 2
         below = float(np.median(depth[cy - 5:cy + 6, cx - 5:cx + 6]))
         if not np.isfinite(below):

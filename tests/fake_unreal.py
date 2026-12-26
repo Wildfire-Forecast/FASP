@@ -36,6 +36,7 @@ def xyz(v):
 
 class FakeUnreal:
     def __init__(self, settings):
+        self.captured = set()
         (self.vehicle, vehicle_settings), = settings["Vehicles"].items()
         self.cameras = vehicle_settings["Cameras"]
         self.colors = cosysairsim.VehicleClient.simGetSegmentationColorMap()
@@ -90,6 +91,10 @@ class FakeUnreal:
                 rendered[name] = self.render(self.cameras[name])
             position, images = rendered[name]
             image = images[image_type]
+            # Like the real plugin, whose first image per camera and type is garbage.
+            if (name, image_type) not in self.captured:
+                self.captured.add((name, image_type))
+                image = np.full_like(image, 0.5)
             as_float = request["pixels_as_float"]
             responses.append({
                 "image_data_uint8": b"" if as_float else image.astype(np.uint8).tobytes(),

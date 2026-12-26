@@ -90,3 +90,34 @@ def test_observed_speed_fades_back_to_rothermel():
     plain, held, fading = growth(600.0, 60.0, None), growth(1e9, 60.0, observer), growth(600.0, 60.0, observer)
     assert min(plain, held) < fading < max(plain, held)
     assert abs(fading - plain) < abs(held - plain) / 2
+
+
+def forecast_reach(observer, now):
+    engine = PredictionEngine(weather_override=WEST_WIND)
+    ring = engine.predict(now, horizons_min=[10.0], observer=observer)["features"][0]["geometry"]["coordinates"][0]
+    xs = [p[0] * M for p in ring]
+    return min(xs), max(xs)
+
+
+def test_edges_seen_standing_still_do_not_spread():
+    now = fires(fire(30))
+    west, east = forecast_reach(observe((0, fires(fire(0)), EVERYTHING), (200, now, EVERYTHING)), now)
+    plain_west, _ = forecast_reach(None, now)
+    assert plain_west < -20.5
+    assert west == pytest.approx(-20.0, abs=0.1)
+    assert east > 31.0
+
+
+@pytest.mark.parametrize("seconds, view", [
+    (60, EVERYTHING),                                           # not watched for long enough
+    (200, [(-5, -300), (300, -300), (300, 300), (-5, 300)]),    # the back edge was out of view
+])
+def test_edges_not_known_to_be_still_keep_spreading(seconds, view):
+    now = fires(fire(30))
+    west, _ = forecast_reach(observe((0, fires(fire(0)), view), (seconds, now, EVERYTHING)), now)
+    assert west < -20.5
+
+
+def test_fire_with_no_advancing_edge_spreads_everywhere():
+    observer = observe((0, fires(fire(30)), EVERYTHING), (200, fires(fire(30)), EVERYTHING))
+    assert observer.quiet_edge(1) is None

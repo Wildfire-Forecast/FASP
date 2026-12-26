@@ -145,6 +145,8 @@ The forecast needs `numpy`, `pyretechnics` and `shapely`. It can also use local 
 
 Without them the ground is treated as flat `GR4` grass, except where the drone maps dry zones.
 
+Once the drone has watched a fire for about three minutes and seen part of its edge advance, edges that stood still are not forecast to spread.
+
 Run the tests with `python -m pytest tests`.
 
 ---

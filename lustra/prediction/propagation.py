@@ -41,6 +41,7 @@ from lustra.prediction.rothermel import SpreadResult
 _EARTH_RADIUS_M = 6_371_000.0
 
 SpreadFn = Callable[[float, float], SpreadResult]
+QuietEdgeFn = Callable[[float, float], bool]
 
 
 @dataclass(frozen=True)
@@ -67,13 +68,15 @@ def propagate_huygens(
     horizons_s: Sequence[float],
     spread_fn: SpreadFn,
     speed_factor: Optional[Callable[[float, float], float]] = None,
+    quiet_edge: Optional[QuietEdgeFn] = None,
     max_step_s: float = 300.0,
     samples_per_ellipse: int = 36,
     max_vertices: int = 200,
 ) -> List[PredictedPerimeter]:
     """Grow the perimeter in steps, re-reading fuel, weather and slope at each new front.
 
-    ``speed_factor(start_s, end_s)`` scales every spread rate during a step. The
+    ``speed_factor(start_s, end_s)`` scales every spread rate during a step.
+    Edges where ``quiet_edge(lat, lon)`` is true do not spread. The
     result keeps bays and inlets of the outline; ground the fire fully
     encircles is reported as burnt.
     """
@@ -102,7 +105,8 @@ def propagate_huygens(
         step_s = (horizon_s - elapsed_s) / n_steps
         for _ in range(n_steps):
             factor = speed_factor(elapsed_s, elapsed_s + step_s) if speed_factor is not None else 1.0
-            burnt = _huygens_step(burnt, step_s * factor, xy_to_lonlat, spread_fn, samples_per_ellipse, max_vertices)
+            burnt = _huygens_step(burnt, step_s * factor, xy_to_lonlat, spread_fn, quiet_edge,
+                                  samples_per_ellipse, max_vertices)
             elapsed_s += step_s
         if burnt.area <= seed.area * 1.001:
             continue
@@ -112,7 +116,7 @@ def propagate_huygens(
 
 
 def _huygens_step(burnt: Polygon, effective_s: float, xy_to_lonlat, spread_fn: SpreadFn,
-                  samples_per_ellipse: int, max_vertices: int) -> Polygon:
+                  quiet_edge: Optional[QuietEdgeFn], samples_per_ellipse: int, max_vertices: int) -> Polygon:
     """Union of the fire with the ellipses swept along each edge of its perimeter."""
     spacing = max(burnt.exterior.length / max_vertices, 1.0)
     outline = burnt.simplify(spacing / 10.0).exterior.segmentize(spacing)
@@ -121,6 +125,9 @@ def _huygens_step(burnt: Polygon, effective_s: float, xy_to_lonlat, spread_fn: S
     waves: List[np.ndarray] = []
     for vertex in vertices:
         lon, lat = xy_to_lonlat(float(vertex[0]), float(vertex[1]))
+        if quiet_edge is not None and quiet_edge(lat, lon):
+            waves.append(vertex[None, :])
+            continue
         s = spread_fn(lat, lon)
         if not math.isfinite(s.direction_of_max_spread_deg) or s.rate_of_spread_ms <= 0.0:
             waves.append(vertex[None, :])
@@ -202,6 +209,7 @@ def propagate_geojson(
     config: Optional[PropagationConfig] = None,
     method: str = "huygens",
     speed_factor: Optional[Callable[[float, float], float]] = None,
+    quiet_edge: Optional[QuietEdgeFn] = None,
 ) -> Dict:
     features = []
     for feature in fire_geojson.get("features", []):
@@ -216,7 +224,7 @@ def propagate_geojson(
         ring_lonlat = [(float(p[0]), float(p[1])) for p in outer_ring]
         if method == "huygens":
             predicted = propagate_huygens(ring_lonlat, track_id=track_id, horizons_s=horizons_s, spread_fn=spread_fn,
-                                          speed_factor=speed_factor)
+                                          speed_factor=speed_factor, quiet_edge=quiet_edge)
         else:
             predicted = propagate(ring_lonlat, track_id=track_id, horizons_s=horizons_s, spread_fn=spread_fn, config=config)
         for p in predicted:

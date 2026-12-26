@@ -108,7 +108,9 @@ class PredictionEngine:
         With an ``observer``, a fire whose head has been seen advancing is
         forecast at that observed speed: Rothermel's rates are scaled by
         observed / predicted, and that correction fades out over
-        ``observed_speed_memory_s``. Fires without a usable observation keep
+        ``observed_speed_memory_s``. Once part of a fire's edge has been seen
+        advancing, only the edges that advanced (or were not in view) spread;
+        edges seen standing still stay put. Fires without a usable observation keep
         Rothermel's own speed. Each forecast's ``speed_factor`` property is the
         correction at the start (1.0 means uncorrected).
         """
@@ -122,12 +124,15 @@ class PredictionEngine:
         spread_fn = self._build_spread_fn(classifier)
         features = []
         for feature in fire_geojson["features"]:
-            factor = self._observed_factor(feature, spread_fn, observer) if observer is not None else 1.0
-
+            factor, quiet_edge = 1.0, None
+            if observer is not None:
+                factor = self._observed_factor(feature, spread_fn, observer)
+                quiet_edge = observer.quiet_edge(int(feature.get("properties", {}).get("track_id", 0)))
             found = propagate_geojson(
                 {"features": [feature]}, horizons_s=horizons_s, spread_fn=spread_fn,
                 config=self.propagation_config, method="huygens",
                 speed_factor=self._fading(factor) if factor != 1.0 else None,
+                quiet_edge=quiet_edge,
             )["features"]
             for f in found:
                 f["properties"]["speed_factor"] = round(factor, 3)

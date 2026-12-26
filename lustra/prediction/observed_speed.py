@@ -1,4 +1,4 @@
-"""Head speed of a fire measured from the outlines the drone has mapped.
+"""Head speed and advancing edges of a fire, from the outlines the drone has mapped.
 
 A mapped outline also grows when the drone simply sees more of a fire that was
 already burning. Growth therefore only counts as spread when the ground the
@@ -10,7 +10,11 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
+
+from shapely import contains_xy, distance, points
+from shapely.geometry import MultiPoint, Polygon
+from shapely.ops import unary_union
 
 LonLat = Tuple[float, float]
 
@@ -54,16 +58,22 @@ class SpreadObserver:
     """Keeps recent fire outlines and measures how fast each head advances.
 
     The defaults ask for at least 20 s and 5 m of growth, so detection jitter
-    of a metre or two does not pass for spread.
+    of a metre or two does not pass for spread. Edges are compared over the
+    longer ``edge_window_s`` and only once watched for ``min_edge_watch_s``,
+    because flanks advance slowly and would look still at first.
     """
 
     def __init__(self, *, window_s: float = 120.0, min_elapsed_s: float = 20.0, min_advance_m: float = 5.0,
-                 snapshot_interval_s: float = 5.0, max_speed_ms: float = 6.0) -> None:
+                 snapshot_interval_s: float = 5.0, max_speed_ms: float = 6.0,
+                 edge_window_s: float = 600.0, min_edge_watch_s: float = 180.0, edge_margin_m: float = 10.0) -> None:
         self.window_s = float(window_s)
         self.min_elapsed_s = float(min_elapsed_s)
         self.min_advance_m = float(min_advance_m)
         self.snapshot_interval_s = float(snapshot_interval_s)
         self.max_speed_ms = float(max_speed_ms)
+        self.edge_window_s = float(edge_window_s)
+        self.min_edge_watch_s = float(min_edge_watch_s)
+        self.edge_margin_m = float(edge_margin_m)
         self._snapshots: Deque[_Snapshot] = deque()
 
     def reset(self) -> None:
@@ -75,14 +85,15 @@ class SpreadObserver:
             return
         footprint = [(float(p[0]), float(p[1])) for p in footprint_lonlat]
         self._snapshots.append(_Snapshot(float(time_s), _rings_by_track(fire_geojson), footprint))
-        while time_s - self._snapshots[0].time_s > self.window_s:
+        while time_s - self._snapshots[0].time_s > max(self.window_s, self.edge_window_s):
             self._snapshots.popleft()
 
     def freeze(self) -> "SpreadObserver":
         """Copy for use on another thread while this one keeps recording."""
         copy = SpreadObserver(window_s=self.window_s, min_elapsed_s=self.min_elapsed_s,
                               min_advance_m=self.min_advance_m, snapshot_interval_s=self.snapshot_interval_s,
-                              max_speed_ms=self.max_speed_ms)
+                              max_speed_ms=self.max_speed_ms, edge_window_s=self.edge_window_s,
+                              min_edge_watch_s=self.min_edge_watch_s, edge_margin_m=self.edge_margin_m)
         copy._snapshots = deque(self._snapshots)
         return copy
 
@@ -102,6 +113,8 @@ class SpreadObserver:
         head = max((p for ring in latest.rings[track_id] for p in ring), key=along)
         for old in self._snapshots:  # oldest first: the longest baseline is the least noisy
             elapsed = latest.time_s - old.time_s
+            if elapsed > self.window_s:
+                continue
             if elapsed < self.min_elapsed_s:
                 return None
             if track_id not in old.rings or len(old.footprint) < 3 or not point_in_ring(*head, old.footprint):
@@ -112,3 +125,60 @@ class SpreadObserver:
             if advance >= self.min_advance_m:
                 return min(advance / elapsed, self.max_speed_ms)
         return None
+
+    def quiet_edge(self, track_id: int) -> Optional[Callable[[float, float], bool]]:
+        """Test for edges that were watched and did not advance, or None if no edge was seen advancing.
+
+        Each edge point is compared with the oldest outline that had it in view.
+        It advanced if it lies at least ``min_advance_m`` outside that outline.
+        Points within ``edge_margin_m`` of an advancing one count as advancing,
+        and so do points not watched for long enough, since nothing is known of them.
+        """
+        if not self._snapshots or track_id not in self._snapshots[-1].rings:
+            return None
+        latest = self._snapshots[-1]
+        lon0, lat0 = latest.rings[track_id][0][0]
+        lon_scale = max(0.1, math.cos(math.radians(lat0))) * _METERS_PER_DEG
+
+        def to_m(ring: Sequence[LonLat]) -> List[Tuple[float, float]]:
+            return [((lon - lon0) * lon_scale, (lat - lat0) * _METERS_PER_DEG) for lon, lat in ring]
+
+        outline = unary_union([Polygon(to_m(r)).buffer(0) for r in latest.rings[track_id] if len(r) >= 4])
+        if outline.is_empty:
+            return None
+        boundary = outline.boundary
+        dense = boundary.segmentize(max(boundary.length / 1000.0, self.edge_margin_m / 4.0))
+        xy = [c for line in getattr(dense, "geoms", [dense]) for c in line.coords]
+        undecided = dict(enumerate(xy))
+        advanced: List[Tuple[float, float]] = []
+        still: List[Tuple[float, float]] = []
+        for old in self._snapshots:
+            if not undecided or latest.time_s - old.time_s < self.min_edge_watch_s:
+                break
+            if len(old.footprint) < 3:
+                continue
+            keys = list(undecided)
+            px, py = zip(*(undecided[k] for k in keys))
+            in_view = contains_xy(Polygon(to_m(old.footprint)).buffer(0), px, py)
+            burnt = unary_union([Polygon(to_m(r)).buffer(0) for rings in old.rings.values() for r in rings if len(r) >= 4])
+            if burnt.is_empty:
+                gaps = [math.inf] * len(keys)
+            else:
+                gaps = distance(points(px, py), burnt)
+            for k, seen, gap in zip(keys, in_view, gaps):
+                if seen:
+                    (advanced if gap >= self.min_advance_m else still).append(undecided.pop(k))
+        if not advanced or not still:
+            return None
+        moving = MultiPoint(advanced + list(undecided.values()))
+        quiet = [p for p, d in zip(still, distance(points(still), moving)) if d > self.edge_margin_m]
+        if not quiet:
+            return None
+        quiet_points = MultiPoint(quiet)
+        reach = max(self.edge_margin_m / 2.0, boundary.length / 1000.0)
+
+        def is_quiet(latitude: float, longitude: float) -> bool:
+            here = points((longitude - lon0) * lon_scale, (latitude - lat0) * _METERS_PER_DEG)
+            return bool(distance(here, quiet_points) <= reach)
+
+        return is_quiet

@@ -17,8 +17,8 @@ would. A second table repeats the test with the wind averaged over the whole
 fire, which separates spread-model error from wind changes. Learned and
 globally tuned models are scored on burn days they were not fitted to.
 
-Three fires were also traced from the published maps to score whole outlines
-through propagate_geojson().
+Some fires were also traced by hand from the published maps, to score whole
+outlines through propagate_geojson() and to tune the shape of the spread.
 
 The learned models need scikit-learn, which the app itself does not use.
 """
@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Dict
 
@@ -42,7 +43,7 @@ from sklearn.preprocessing import StandardScaler
 
 from lustra.prediction.fuel_model import get_fuel_model
 from lustra.prediction.propagation import propagate_geojson
-from lustra.prediction.rothermel import SpreadResult, compute_spread
+from lustra.prediction.rothermel import compute_spread
 from lustra.prediction.validation import sorensen_index
 from lustra.prediction.weather import WeatherSnapshot, midflame_wind_speed
 
@@ -50,6 +51,9 @@ _KG_M2_TO_LB_FT2 = 0.204816
 _PER_CM_TO_PER_FT = 30.48
 _CORNER_WINDS = ["NE2mWind.ms", "NW2mWind.ms", "SW2mWind.ms", "SE2mWind.ms"]
 _OUTLINES = Path(__file__).with_name("annaburroo_outlines.json")
+OUTLINE_MODELS = ("App, dry-zone fuel (GR4)", "GR4 cured x one tuned factor",
+                  "Speed just seen, held constant", "Hybrid, site + seen")
+_STRETCHES = [0.7, 1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
 _METERS_PER_DEG = math.pi * 6_371_000.0 / 180.0
 _CURED_HERB_MOISTURE_PCT = 30.0  # at or below this, all herbaceous fuel burns as dead
 
@@ -177,52 +181,103 @@ def score(fires: pd.DataFrame, speeds: Dict[str, np.ndarray]) -> pd.DataFrame:
     return pd.DataFrame(rows).T
 
 
-def error_gap(fires, speeds, a: str, b: str, n: int = 4000):
+def error_gap(fires, speeds, a: str, b: str):
     """Mean head-distance error of a minus b in metres, with a 95% interval over burn days."""
     travel, t = fires.travel_m.to_numpy(), fires.horizon_s.to_numpy()
     gap = np.abs(speeds[a] * t - travel) - np.abs(speeds[b] * t - travel)
-    by_day = [gap[fires.day == d] for d in fires.day.unique()]
+    return day_interval(gap, fires.day.to_numpy())
+
+
+def _ring(points):
+    return [(x / _METERS_PER_DEG, y / _METERS_PER_DEG) for x, y in points]
+
+
+def _area(points) -> float:
+    x, y = np.array(points).T
+    return 0.5 * abs(x @ np.roll(y, -1) - y @ np.roll(x, -1))
+
+
+def grass_length_to_width(wind_10m_ms: float) -> float:
+    """Published length-to-breadth ratio for grass fires, as used in CSIRO Spark.
+
+    https://research.csiro.au/spark/resources/model-library/csiro-grassland-models
+    """
+    kmh = wind_10m_ms * 3.6
+    return 1.1 * kmh ** 0.464 if kmh >= 5.0 else 1.0
+
+
+def outline_forecast(fire, traced: dict, ros: float, stretch=1.0):
+    """(overlap, newly burnt area / observed) for one traced fire, through the app's propagation.
+
+    Heading comes from the two fronts already seen. ``stretch`` multiplies
+    Rothermel's length-to-width ratio: above 1 the fire spreads less to the
+    sides and rear while the head keeps its speed. ``stretch="grass"`` replaces
+    the ratio with the published grass-fire one (see grass_length_to_width).
+    """
+    early, late = traced["early_front"], traced["late_front"]
+    weather = WeatherSnapshot(0.0, 0.0, "", fire.temp, fire.rh, fire.wind10, (traced["heading_deg"] + 180) % 360)
+    shape = compute_spread(get_fuel_model("GR4"), weather, live_herb_moisture_pct=_CURED_HERB_MOISTURE_PCT)
+    ratio = (grass_length_to_width(fire.wind10) if stretch == "grass"
+             else max(1.0, shape.length_to_width_ratio * stretch))
+    spread = replace(shape, rate_of_spread_ms=float(ros), length_to_width_ratio=ratio,
+                     eccentricity=math.sqrt(1.0 - 1.0 / ratio ** 2))
+    geojson = {"features": [{"properties": {"track_id": 0},
+                             "geometry": {"type": "Polygon", "coordinates": [_ring(early)]}}]}
+    found = propagate_geojson(geojson, horizons_s=[traced["horizon_s"]], spread_fn=lambda *_: spread)["features"]
+    if not found:  # the app reports nothing when the fire barely grows
+        return sorensen_index(_ring(early), _ring(late), grid_resolution_m=1.0), 0.0
+    overlap = sorensen_index(found[0]["geometry"]["coordinates"][0], _ring(late), grid_resolution_m=1.0)
+    grown = (found[0]["properties"]["area_m2"] - _area(early)) / (_area(late) - _area(early))
+    return overlap, grown
+
+
+def outline_scores(fires: pd.DataFrame, speeds: Dict[str, np.ndarray]):
+    """Score every speed model on the traced fires, with three shapes.
+
+    Plain is Rothermel's own ellipse, grass is the published grass-fire ratio
+    (nothing fitted here), and tuned is one number per speed model, the length-to-width
+    stretch, chosen on the other burn days.
+    """
+    traced = json.loads(_OUTLINES.read_text(encoding="utf-8"))["fires"]
+    names = list(traced)
+    rows = fires.set_index("fire").loc[names]
+    where = [fires.index[fires.fire == n][0] for n in names]
+    days = rows.day.to_numpy()
+    true_speed = []
+    for n in names:
+        heading = math.radians(traced[n]["heading_deg"])
+        along = np.array([math.sin(heading), math.cos(heading)])
+        ahead = (np.array(traced[n]["late_front"]) @ along).max() - (np.array(traced[n]["early_front"]) @ along).max()
+        true_speed.append(ahead / traced[n]["horizon_s"])
+    candidates = {k: speeds[k][where] for k in OUTLINE_MODELS}
+    candidates["Perfect head speed (reference)"] = np.array(true_speed)
+
+    summary, detail = {}, pd.DataFrame({"fire": names, "day": days})
+    for name, ros in candidates.items():
+        grid = np.array([[outline_forecast(rows.loc[n], traced[n], r, k) for k in _STRETCHES]
+                         for n, r in zip(names, ros)])
+        chosen = np.array([grid[days != d, :, 0].mean(axis=0).argmax() for d in days])
+        each = np.arange(len(names))
+        plain, fixed = grid[each, _STRETCHES.index(1.0)], grid[each, chosen]
+        grass = np.array([outline_forecast(rows.loc[n], traced[n], r, "grass") for n, r in zip(names, ros)])
+        summary[name] = {
+            "overlap": plain[:, 0].mean(), "new area/observed": np.median(plain[:, 1]),
+            "overlap, grass shape": grass[:, 0].mean(), "area, grass shape": np.median(grass[:, 1]),
+            "overlap, tuned shape": fixed[:, 0].mean(), "area, tuned shape": np.median(fixed[:, 1]),
+            "stretch": np.median(np.array(_STRETCHES)[chosen]),
+        }
+        detail[f"{name} | plain"] = plain[:, 0]
+        detail[f"{name} | grass shape"], detail[f"{name} | tuned shape"] = grass[:, 0], fixed[:, 0]
+    return pd.DataFrame(summary).T, detail
+
+
+def day_interval(gap: np.ndarray, days: np.ndarray, n: int = 4000):
+    """Mean of ``gap`` with a 95% interval from resampling whole burn days."""
+    by_day = [gap[days == d] for d in np.unique(days)]
     rng = np.random.default_rng(0)
     draws = [np.concatenate([by_day[i] for i in rng.integers(len(by_day), size=len(by_day))]).mean()
              for _ in range(n)]
     return gap.mean(), *np.percentile(draws, [2.5, 97.5])
-
-
-def outline_scores(fires: pd.DataFrame, speeds: Dict[str, np.ndarray]) -> pd.DataFrame:
-    """Dice overlap and newly burnt area for the traced fires, using the app's propagation.
-
-    Heading comes from the two fronts already seen; ellipse shape is Rothermel's.
-    """
-    def ring(points):
-        return [(x / _METERS_PER_DEG, y / _METERS_PER_DEG) for x, y in points]
-
-    def area(points):
-        x, y = np.array(points).T
-        return 0.5 * abs(x @ np.roll(y, -1) - y @ np.roll(x, -1))
-
-    rows = []
-    for fire_id, traced in json.loads(_OUTLINES.read_text(encoding="utf-8"))["fires"].items():
-        i = fires.index[fires.fire == fire_id][0]
-        fire, early, late = fires.loc[i], traced["early_front"], traced["late_front"]
-        weather = WeatherSnapshot(0.0, 0.0, "", fire.temp, fire.rh, fire.wind10, (traced["heading_deg"] + 180) % 360)
-        shape = compute_spread(get_fuel_model("GR4"), weather, live_herb_moisture_pct=_CURED_HERB_MOISTURE_PCT)
-        geojson = {"features": [{"properties": {"track_id": 0},
-                                 "geometry": {"type": "Polygon", "coordinates": [ring(early)]}}]}
-        rows.append({"fire": fire_id, "forecast": "No spread at all",
-                     "overlap": sorensen_index(ring(early), ring(late), grid_resolution_m=1.0),
-                     "new area / observed": 0.0})
-        for name, ros in speeds.items():
-            spread = SpreadResult(**{**shape.__dict__, "rate_of_spread_ms": float(ros[i])})
-            found = propagate_geojson(geojson, horizons_s=[traced["horizon_s"]], spread_fn=lambda *_: spread)
-            predicted = found["features"][0]
-            rows.append({
-                "fire": fire_id, "forecast": name,
-                "overlap": sorensen_index(predicted["geometry"]["coordinates"][0], ring(late), grid_resolution_m=1.0),
-                "new area / observed": (predicted["properties"]["area_m2"] - area(early)) / (area(late) - area(early)),
-            })
-    table = pd.DataFrame(rows)
-    order = list(dict.fromkeys(table.forecast))
-    return table.pivot(index="forecast", columns="fire").loc[order]
 
 
 def main() -> None:
@@ -233,6 +288,7 @@ def main() -> None:
 
     fires = load_fires(args.data_dir)
     speeds = forecast_all(fires)
+    outlines, detail = outline_scores(fires, speeds)
     lines = [
         "Spread forecast vs. real grass fires (Annaburroo, 1986)",
         f"{len(fires)} fires on {fires.day.nunique()} burn days; forecast horizon median "
@@ -241,8 +297,8 @@ def main() -> None:
         "", "Wind measured up to the start of the forecast", score(fires, speeds).round(2).to_string(),
         "", "Wind averaged over the whole fire (not available to a live forecast)",
         score(fires, forecast_all(fires.assign(wind10=fires.wind10_whole_fire))).round(2).to_string(),
-        "", "Whole outlines, three traced fires (overlap = Dice, 1 is perfect)",
-        outline_scores(fires, speeds).round(2).to_string(),
+        "", f"Whole outlines, {len(detail)} traced fires (overlap = Dice, 1 is perfect; area = median ratio)",
+        outlines.round(2).to_string(),
         "", "Difference in mean error, metres (95% interval, resampling burn days)",
     ]
     hybrid = "Hybrid, site + seen"
@@ -250,6 +306,18 @@ def main() -> None:
                   "ML without Rothermel"):
         mean, lo, hi = error_gap(fires, speeds, hybrid, other)
         lines.append(f"  {hybrid} minus {other}: {mean:+.1f} ({lo:+.1f} to {hi:+.1f})")
+    days = detail.day.to_numpy()
+    lines += ["", "Difference in outline overlap (95% interval, resampling burn days)"]
+    for a, b in (
+        ("Speed just seen, held constant | grass shape", "Speed just seen, held constant | plain"),
+        ("Hybrid, site + seen | grass shape", "Hybrid, site + seen | plain"),
+        ("Hybrid, site + seen | tuned shape", "Hybrid, site + seen | grass shape"),
+        ("Hybrid, site + seen | grass shape", "Speed just seen, held constant | grass shape"),
+        ("Hybrid, site + seen | grass shape", "App, dry-zone fuel (GR4) | plain"),
+    ):
+        mean, lo, hi = day_interval((detail[a] - detail[b]).to_numpy(), days)
+        lines.append(f"  {a} minus {b}: {mean:+.3f} ({lo:+.3f} to {hi:+.3f})")
+    lines.append("")
     long = (fires.horizon_s >= fires.horizon_s.median()).to_numpy()
     for label, mask in (("shorter", ~long), ("longer", long)):
         half = score(fires[mask], {k: v[mask] for k, v in speeds.items()})["mean error m"]
@@ -262,6 +330,7 @@ def main() -> None:
         (args.out / "real_burn_accuracy_report.txt").write_text(report + "\n", encoding="utf-8")
         table = fires.assign(**{f"ros {k}": v for k, v in speeds.items()})
         table.to_csv(args.out / "real_burn_forecasts.csv", index=False)
+        detail.to_csv(args.out / "real_burn_outlines.csv", index=False)
 
 
 if __name__ == "__main__":

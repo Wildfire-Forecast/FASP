@@ -201,3 +201,19 @@ def test_models_export_upright_centred_and_in_metres(tmp_path):
     assert position["max"][1] == pytest.approx(0.84, abs=0.01)
     assert position["max"][2] == pytest.approx(FLAME_HALF_WIDTH_M, abs=0.01)
     assert position["min"][2] == pytest.approx(-FLAME_HALF_WIDTH_M, abs=0.01)
+
+
+def test_view_for_spread_reaches_past_the_map_decay_cap():
+    from lustra.app import LustraApp
+
+    app = object.__new__(LustraApp)
+    app.width = app.height = 640
+    app.fx = app.fy = app.cx = app.cy = 320.0
+    app.current_left_eye, app.current_left_target = np.array([0.0, 0.0, 60.0]), np.array([0.0, 20.0, 0.0])
+    app.cam_up = UP
+    for height, reach in ((60.0, 100.0), (18.0, 45.0)):
+        app.drone_height_m = height
+        decay, _ = app.compute_camera_footprint()
+        view, _ = app.compute_camera_footprint(max_range_m=np.inf)
+        assert max(np.hypot(*p) for p in decay) <= 45.01
+        assert max(np.hypot(*p) for p in view) >= reach - 0.01

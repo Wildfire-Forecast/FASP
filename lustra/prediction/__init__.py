@@ -6,6 +6,7 @@ Submodules:
 - terrain:     Open-Topo-Data SRTM client, slope/aspect via Horn (1981).
 - rothermel:   SI adapter over pyretechnics' Rothermel implementation.
 - propagation: Huygens wavelet (Finney 1998) and Richards (1990) normal march.
+- map_layers:  Fuel and terrain from local GeoTIFFs.
 - observed_speed: Head speed measured from the outlines mapped so far.
 - pipeline:    PredictionEngine that ties everything together.
 - validation:  Reference scenarios and Sorensen perimeter agreement metric.

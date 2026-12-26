@@ -13,7 +13,10 @@ behavior fuel models. USDA Forest Service GTR RMRS-GTR-153.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, Iterable, Optional
+
+import pyretechnics.fuel_models as pf
 
 
 _TONS_PER_ACRE_TO_KG_PER_M2 = 0.2241702
@@ -81,7 +84,8 @@ DEFAULT_DRONE_CLASS_TO_FUEL_CODE: Dict[str, str] = {
     "timber_litter": "TL3",
     "nonburnable": "NB1",
     "barren": "NB1",
-    "default": "GR1",
+    # Best on the 2019-2021 Portuguese wildfires; GR1 covered about a tenth of the real distance.
+    "default": "GR4",
 }
 
 
@@ -90,6 +94,28 @@ def get_fuel_model(code: str) -> FuelModel:
     if key not in FUEL_MODEL_CATALOG:
         raise KeyError(f"Fuel model {code!r} not in catalog. Available: {sorted(FUEL_MODEL_CATALOG)}")
     return FUEL_MODEL_CATALOG[key]
+
+
+_NUMBER_RANGES = (("NB", 91, 99), ("GR", 101, 109), ("GS", 121, 124), ("SH", 141, 149),
+                  ("TU", 161, 165), ("TL", 181, 189), ("SB", 201, 204))
+_LB_PER_FT2_TO_T_PER_AC = 21.78
+
+
+@lru_cache(maxsize=None)
+def get_fuel_model_by_number(number: int) -> Optional[FuelModel]:
+    """Any standard Scott and Burgan model by number, or None if there is no such model."""
+    for fuel in FUEL_MODEL_CATALOG.values():
+        if fuel.number == number:
+            return fuel
+    for prefix, first, last in _NUMBER_RANGES:
+        if first <= number <= last and pf.fuel_model_exists(number):
+            m = pf.get_fuel_model(number)
+            code = f"{prefix}{number - first + 1}"
+            loads = [w * _LB_PER_FT2_TO_T_PER_AC for w in m["w_o"]]
+            return FuelModel(code, number, f"Scott and Burgan {code}", bool(m["dynamic"]), m["delta"],
+                             100.0 * m["M_x"][0], loads[0], loads[1], loads[2], loads[4], loads[5],
+                             int(m["sigma"][0]), int(m["sigma"][4]), int(m["sigma"][5]))
+    return None
 
 
 def list_fuel_models() -> Iterable[FuelModel]:

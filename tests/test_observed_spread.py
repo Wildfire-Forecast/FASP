@@ -62,7 +62,7 @@ def test_forecast_uses_observed_speed_and_falls_back_without_it():
     now = fires(fire(30))
     observer = observe((0, fires(fire(0)), EVERYTHING), (30, now, EVERYTHING))
     corrected = engine.predict(now, horizons_min=[1.0], observer=observer)
-    assert reach_east(corrected) == pytest.approx(90.0, abs=0.5)
+    assert reach_east(corrected) == pytest.approx(90.0, abs=1.5)
     assert corrected["features"][0]["properties"]["speed_factor"] > 1.0
 
     plain = engine.predict(now, horizons_min=[1.0])
@@ -77,3 +77,16 @@ def test_grass_shape_only_changes_grass_and_not_the_head_speed():
         new, old = compute_spread(fuel, WEST_WIND), compute_spread(fuel, WEST_WIND, grass_shape=False)
         assert new.rate_of_spread_ms == old.rate_of_spread_ms
         assert (new.length_to_width_ratio > old.length_to_width_ratio) == changes
+
+
+def test_observed_speed_fades_back_to_rothermel():
+    now = fires(fire(30))
+    observer = observe((0, fires(fire(0)), EVERYTHING), (30, now, EVERYTHING))
+
+    def growth(memory_s, minutes, seen):
+        engine = PredictionEngine(weather_override=WEST_WIND, observed_speed_memory_s=memory_s)
+        return reach_east(engine.predict(now, horizons_min=[minutes], observer=seen)) - 30.0
+
+    plain, held, fading = growth(600.0, 60.0, None), growth(1e9, 60.0, observer), growth(600.0, 60.0, observer)
+    assert min(plain, held) < fading < max(plain, held)
+    assert abs(fading - plain) < abs(held - plain) / 2

@@ -29,6 +29,15 @@ class TerrainSample:
     aspect_deg: float
 
 
+def slope_and_aspect(north: float, south: float, east: float, west: float, spacing_m: float) -> Tuple[float, float]:
+    """Slope and downslope bearing (degrees) from the four neighbours' elevations."""
+    dz_dy = (north - south) / (2.0 * spacing_m)
+    dz_dx = (east - west) / (2.0 * spacing_m)
+    if dz_dx == 0.0 and dz_dy == 0.0:
+        return 0.0, 0.0
+    return math.degrees(math.atan(math.hypot(dz_dx, dz_dy))), math.degrees(math.atan2(-dz_dx, -dz_dy)) % 360.0
+
+
 class TerrainProvider:
     def __init__(self, *, neighbor_spacing_m: float = 30.0, cache_grid_deg: float = 0.001,
                  request_pause_s: float = 1.05, timeout_s: float = 15.0) -> None:
@@ -66,13 +75,7 @@ class TerrainProvider:
         ]
         elevations = self._query_elevations(points)
         center, north, south, east, west = elevations
-        dz_dy = (north - south) / (2.0 * self.neighbor_spacing_m)
-        dz_dx = (east - west) / (2.0 * self.neighbor_spacing_m)
-        slope_deg = math.degrees(math.atan(math.hypot(dz_dx, dz_dy)))
-        if dz_dx == 0.0 and dz_dy == 0.0:
-            aspect_deg = 0.0
-        else:
-            aspect_deg = math.degrees(math.atan2(-dz_dx, -dz_dy)) % 360.0
+        slope_deg, aspect_deg = slope_and_aspect(north, south, east, west, self.neighbor_spacing_m)
         return TerrainSample(latitude, longitude, float(center), float(slope_deg), float(aspect_deg))
 
     def _query_elevations(self, points: Iterable[Tuple[float, float]]) -> List[float]:

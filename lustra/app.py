@@ -149,7 +149,7 @@ class LustraApp:
         except FileNotFoundError:
             pass
 
-        self.prediction_engine = PredictionEngine()
+        self.prediction_engine = PredictionEngine.with_maps(os.path.join(self.paths.root_dir, "maps"))
         self.spread_observer = SpreadObserver()
         self.prediction_horizons_min = (15.0, 30.0, 60.0)
         self._prediction_interval_s = 15.0

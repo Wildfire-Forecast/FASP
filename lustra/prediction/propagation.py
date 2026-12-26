@@ -2,11 +2,10 @@
 
 Two algorithms are provided:
 
-- :func:`propagate_huygens` (default): each input perimeter vertex is
-  treated as an ignition point that emits an Anderson (1983) elliptical
-  wave after time t. The predicted perimeter is the convex envelope of
-  the union of those ellipses. This is Finney (1998) FARSITE-style
-  propagation; no timestepping error, no vertex blow-up at long horizons.
+- :func:`propagate_huygens` (default): each perimeter vertex is treated as
+  an ignition point that emits an Anderson (1983) elliptical wave. Every
+  step burns the union of the ellipses swept along each edge, as in Finney
+  (1998) FARSITE, so concave outlines stay concave.
 - :func:`propagate` (Richards 1990): outward-normal march with timestep.
   Exposed for comparison and strongly time-varying weather.
 
@@ -33,6 +32,8 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from shapely.geometry import MultiPoint, Polygon
+from shapely.ops import unary_union
 
 from lustra.prediction.rothermel import SpreadResult
 
@@ -65,14 +66,20 @@ def propagate_huygens(
     track_id: int,
     horizons_s: Sequence[float],
     spread_fn: SpreadFn,
+    speed_factor: Optional[Callable[[float, float], float]] = None,
+    max_step_s: float = 300.0,
     samples_per_ellipse: int = 36,
+    max_vertices: int = 200,
 ) -> List[PredictedPerimeter]:
-    horizons_sorted = sorted({float(h) for h in horizons_s if h > 0})
-    if not horizons_sorted:
-        return []
+    """Grow the perimeter in steps, re-reading fuel, weather and slope at each new front.
 
+    ``speed_factor(start_s, end_s)`` scales every spread rate during a step. The
+    result keeps bays and inlets of the outline; ground the fire fully
+    encircles is reported as burnt.
+    """
+    horizons_sorted = sorted({float(h) for h in horizons_s if h > 0})
     ring = _close_ring(list(initial_perimeter_lonlat))
-    if len(ring) < 4:
+    if not horizons_sorted or len(ring) < 4:
         return []
 
     centroid_lon = float(np.mean([p[0] for p in ring[:-1]]))
@@ -83,89 +90,57 @@ def propagate_huygens(
     def xy_to_lonlat(x: float, y: float) -> Tuple[float, float]:
         return (centroid_lon + x / meters_per_deg_lon, centroid_lat + y / meters_per_deg_lat)
 
-    vertices_xy = np.array(
-        [((lon - centroid_lon) * meters_per_deg_lon, (lat - centroid_lat) * meters_per_deg_lat) for lon, lat in ring[:-1]],
-        dtype=np.float64,
-    )
-
-    spreads: List[Optional[Tuple[float, float, float, np.ndarray]]] = []
-    any_growth = False
-    for x, y in vertices_xy:
-        lon, lat = xy_to_lonlat(float(x), float(y))
-        s = spread_fn(lat, lon)
-        if not math.isfinite(s.direction_of_max_spread_deg) or s.rate_of_spread_ms <= 0.0:
-            spreads.append(None)
-            continue
-        any_growth = True
-        head_rad = math.radians(s.direction_of_max_spread_deg)
-        head_unit = np.array([math.sin(head_rad), math.cos(head_rad)], dtype=np.float64)
-        spreads.append((float(s.rate_of_spread_ms), float(s.eccentricity), float(s.length_to_width_ratio), head_unit))
-
-    if not any_growth:
+    seed = _solid(Polygon([((lon - centroid_lon) * meters_per_deg_lon, (lat - centroid_lat) * meters_per_deg_lat)
+                           for lon, lat in ring]).buffer(0))
+    if seed.is_empty:
         return []
 
-    # Baseline hull area of just the seed vertices (no propagation). The
-    # propagated hull must exceed this to count as "real" growth; for an
-    # irregular concave input polygon, this prevents the hull from being
-    # reported as a "prediction" when nothing actually moved.
-    seed_hull = _convex_hull_ring(vertices_xy.copy())
-    seed_hull_area = _ring_area_m2(seed_hull) if seed_hull.shape[0] >= 3 else 0.0
-
+    burnt, elapsed_s = seed, 0.0
     results: List[PredictedPerimeter] = []
     for horizon_s in horizons_sorted:
-        points_xy: List[np.ndarray] = []
-        for vertex_xy, spread in zip(vertices_xy, spreads):
-            if spread is None:
-                points_xy.append(vertex_xy.copy())
-                continue
-            ros_max, e, _lw, head_unit = spread
-            a = ros_max * horizon_s / max(1.0 + e, 1e-6)
-            b = a * math.sqrt(max(1.0 - e * e, 0.0))
-            c = a * e
-            center = vertex_xy + c * head_unit
-            perp_unit = np.array([head_unit[1], -head_unit[0]], dtype=np.float64)
-            for k in range(samples_per_ellipse):
-                phi = 2.0 * math.pi * k / samples_per_ellipse
-                local_x = a * math.cos(phi)
-                local_y = b * math.sin(phi)
-                points_xy.append(center + local_x * head_unit + local_y * perp_unit)
-
-        if not points_xy:
+        n_steps = math.ceil((horizon_s - elapsed_s) / max_step_s)
+        step_s = (horizon_s - elapsed_s) / n_steps
+        for _ in range(n_steps):
+            factor = speed_factor(elapsed_s, elapsed_s + step_s) if speed_factor is not None else 1.0
+            burnt = _huygens_step(burnt, step_s * factor, xy_to_lonlat, spread_fn, samples_per_ellipse, max_vertices)
+            elapsed_s += step_s
+        if burnt.area <= seed.area * 1.001:
             continue
-        all_points = np.array(points_xy, dtype=np.float64)
-        hull_ring = _convex_hull_ring(all_points)
-        if hull_ring.shape[0] < 3:
-            continue
-        area_m2 = _ring_area_m2(hull_ring)
-        if area_m2 <= seed_hull_area * 1.001:
-            continue
-
-        ring_lonlat = [xy_to_lonlat(float(x), float(y)) for x, y in hull_ring]
-        ring_lonlat.append(ring_lonlat[0])
-        results.append(PredictedPerimeter(track_id, float(horizon_s), ring_lonlat, float(area_m2)))
+        ring_lonlat = [xy_to_lonlat(x, y) for x, y in burnt.exterior.coords]
+        results.append(PredictedPerimeter(track_id, float(horizon_s), ring_lonlat, float(burnt.area)))
     return results
 
 
-def _convex_hull_ring(points_xy: np.ndarray) -> np.ndarray:
-    pts = points_xy[np.lexsort((points_xy[:, 1], points_xy[:, 0]))]
-    if pts.shape[0] <= 2:
-        return pts
+def _huygens_step(burnt: Polygon, effective_s: float, xy_to_lonlat, spread_fn: SpreadFn,
+                  samples_per_ellipse: int, max_vertices: int) -> Polygon:
+    """Union of the fire with the ellipses swept along each edge of its perimeter."""
+    spacing = max(burnt.exterior.length / max_vertices, 1.0)
+    outline = burnt.simplify(spacing / 10.0).exterior.segmentize(spacing)
+    vertices = np.array(outline.coords, dtype=np.float64)[:-1]
+    phi = np.linspace(0.0, 2.0 * math.pi, samples_per_ellipse, endpoint=False)
+    waves: List[np.ndarray] = []
+    for vertex in vertices:
+        lon, lat = xy_to_lonlat(float(vertex[0]), float(vertex[1]))
+        s = spread_fn(lat, lon)
+        if not math.isfinite(s.direction_of_max_spread_deg) or s.rate_of_spread_ms <= 0.0:
+            waves.append(vertex[None, :])
+            continue
+        e = float(s.eccentricity)
+        a = s.rate_of_spread_ms * effective_s / (1.0 + e)
+        b = a * math.sqrt(max(1.0 - e * e, 0.0))
+        head = math.radians(s.direction_of_max_spread_deg)
+        head_unit = np.array([math.sin(head), math.cos(head)])
+        side_unit = np.array([head_unit[1], -head_unit[0]])
+        waves.append(vertex + a * e * head_unit
+                     + np.outer(a * np.cos(phi), head_unit) + np.outer(b * np.sin(phi), side_unit))
+    swept = [MultiPoint(np.vstack([waves[i - 1], waves[i]])).convex_hull for i in range(len(waves))]
+    return _solid(unary_union([burnt, *swept]))
 
-    def cross(o, a, b) -> float:
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 
-    lower: List[np.ndarray] = []
-    for p in pts:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
-            lower.pop()
-        lower.append(p)
-    upper: List[np.ndarray] = []
-    for p in pts[::-1]:
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
-            upper.pop()
-        upper.append(p)
-    hull = lower[:-1] + upper[:-1]
-    return np.array(hull, dtype=np.float64)
+def _solid(shape) -> Polygon:
+    """Largest polygon of a shape, with interior holes filled."""
+    parts = [g for g in getattr(shape, "geoms", [shape]) if isinstance(g, Polygon) and not g.is_empty]
+    return Polygon(max(parts, key=lambda g: g.area).exterior) if parts else Polygon()
 
 
 def propagate(
@@ -226,6 +201,7 @@ def propagate_geojson(
     spread_fn: SpreadFn,
     config: Optional[PropagationConfig] = None,
     method: str = "huygens",
+    speed_factor: Optional[Callable[[float, float], float]] = None,
 ) -> Dict:
     features = []
     for feature in fire_geojson.get("features", []):
@@ -239,7 +215,8 @@ def propagate_geojson(
         track_id = int(feature.get("properties", {}).get("track_id", 0))
         ring_lonlat = [(float(p[0]), float(p[1])) for p in outer_ring]
         if method == "huygens":
-            predicted = propagate_huygens(ring_lonlat, track_id=track_id, horizons_s=horizons_s, spread_fn=spread_fn)
+            predicted = propagate_huygens(ring_lonlat, track_id=track_id, horizons_s=horizons_s, spread_fn=spread_fn,
+                                          speed_factor=speed_factor)
         else:
             predicted = propagate(ring_lonlat, track_id=track_id, horizons_s=horizons_s, spread_fn=spread_fn, config=config)
         for p in predicted:

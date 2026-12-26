@@ -153,7 +153,7 @@ def forecast_all(fires: pd.DataFrame) -> Dict[str, np.ndarray]:
     seen = np.column_stack([np.log(fires.seen_ros), np.log(fires.seen_dist)])
     ridge = make_pipeline(StandardScaler(), RidgeCV(np.logspace(-2, 3, 20)))
     return {
-        "App, default fuel (GR1)": each(lambda f: app_ros(f, "GR1")),
+        "App, old default (GR1)": each(lambda f: app_ros(f, "GR1")),
         "App, dry-zone fuel (GR4)": each(lambda f: app_ros(f, "GR4")),
         "App, GR4, grass fully cured": cured,
         "Rothermel, measured fuel": each(measured_fuel_ros),

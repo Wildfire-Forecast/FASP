@@ -334,3 +334,20 @@ def test_the_forecast_reads_the_slope_the_fire_burns_on():
     sample = ForecastTerrain(uniform_forest_hill(0.2), lambda lon, lat: (lon, lat)).get(0.0, 0.0)
     assert sample.slope_deg == pytest.approx(np.degrees(np.arctan(0.2)))
     assert sample.aspect_deg == pytest.approx(180.0)  # rises to the north, so it faces south
+
+
+def test_view_for_spread_reaches_past_the_map_decay_cap():
+    from lustra.app import LustraApp
+
+    app = object.__new__(LustraApp)
+    app.terrain = flat(1000.0)
+    app.width = app.height = 640
+    app.fx = app.fy = app.cx = app.cy = 320.0
+    app.current_left_eye, app.current_left_target = np.array([0.0, 0.0, 80.0]), np.array([0.0, 80.0, 0.0])
+    app.cam_up = UP
+    for height, reach in ((80.0, 190.0), (60.0, 150.0)):
+        app.drone_height_m = height
+        decay, _ = app.compute_camera_footprint()
+        view, _ = app.compute_camera_footprint(max_range_m=np.inf)
+        assert max(np.hypot(*p) for p in decay) <= 150.01
+        assert max(np.hypot(*p) for p in view) >= reach - 0.01

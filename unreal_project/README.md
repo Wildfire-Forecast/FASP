@@ -27,6 +27,7 @@ with about a million trees, shrubs and tufts of grass. It needs no administrator
 powershell -ExecutionPolicy Bypass -File .\lustra.ps1 check   # test the setup, save sample images
 powershell -ExecutionPolicy Bypass -File .\lustra.ps1 run     # start Lustra
 powershell -ExecutionPolicy Bypass -File .\lustra.ps1 build   # build the level again after a change
+powershell -ExecutionPolicy Bypass -File .\lustra.ps1 forecast   # score the forecasts against the true fires
 ```
 
 Without git, `lustra.ps1 update` fetches the latest code (add a branch name for

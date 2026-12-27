@@ -37,6 +37,22 @@ def point_in_ring(lon: float, lat: float, ring_lonlat: Sequence[Sequence[float]]
     return inside
 
 
+def _local_metres(lon0: float, lat0: float) -> Callable[[Sequence[LonLat]], List[Tuple[float, float]]]:
+    """Converter from (lon, lat) points to metres east and north of ``(lon0, lat0)``."""
+    lon_scale = max(0.1, math.cos(math.radians(lat0))) * _METERS_PER_DEG
+    return lambda ring: [((lon - lon0) * lon_scale, (lat - lat0) * _METERS_PER_DEG) for lon, lat in ring]
+
+
+def _densify(ring: Sequence[LonLat], step_m: float) -> List[LonLat]:
+    """The ring's vertices, with extra points so that neighbours are at most ``step_m`` apart."""
+    dense: List[LonLat] = []
+    for a, b in zip(ring, list(ring[1:]) + [ring[0]]):
+        length_m = math.hypot((b[0] - a[0]) * math.cos(math.radians(a[1])), b[1] - a[1]) * _METERS_PER_DEG
+        n = max(1, math.ceil(length_m / step_m))
+        dense += [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(n)]
+    return dense
+
+
 @dataclass(frozen=True)
 class _Snapshot:
     time_s: float
@@ -98,7 +114,12 @@ class SpreadObserver:
         return copy
 
     def head_speed_ms(self, track_id: int, heading_deg: float) -> Optional[float]:
-        """Speed of the outline's leading point along ``heading_deg``, or None without solid evidence."""
+        """Speed of the outline's leading edge along ``heading_deg``, or None without solid evidence.
+
+        The leading edge is the part of the outline within ``min_advance_m`` of
+        the furthest point. The speed comes from its furthest point that was in
+        view earlier, on ground that was not burning then.
+        """
         if not self._snapshots or not math.isfinite(heading_deg):
             return None
         latest = self._snapshots[-1]
@@ -110,18 +131,29 @@ class SpreadObserver:
         def along(p: LonLat) -> float:
             return (p[0] * lon_scale * east + p[1] * north) * _METERS_PER_DEG
 
-        head = max((p for ring in latest.rings[track_id] for p in ring), key=along)
+        lon0, lat0 = latest.rings[track_id][0][0]
+        to_m = _local_metres(lon0, lat0)
+        head_along = max(along(p) for ring in latest.rings[track_id] for p in ring)
+        # Any part of the leading edge will do: on a wide front, one end is often out of view.
+        front = [p for ring in latest.rings[track_id] for p in _densify(ring, self.min_advance_m)
+                 if along(p) > head_along - self.min_advance_m]
+        front_x, front_y = zip(*to_m(front))
         for old in self._snapshots:  # oldest first: the longest baseline is the least noisy
             elapsed = latest.time_s - old.time_s
             if elapsed > self.window_s:
                 continue
             if elapsed < self.min_elapsed_s:
                 return None
-            if track_id not in old.rings or len(old.footprint) < 3 or not point_in_ring(*head, old.footprint):
+            if track_id not in old.rings or len(old.footprint) < 3:
                 continue
-            if any(point_in_ring(*head, ring) for rings in old.rings.values() for ring in rings):
+            burnt = unary_union([Polygon(to_m(r)).buffer(0) for rings in old.rings.values() for r in rings if len(r) >= 4])
+            if contains_xy(burnt, front_x, front_y).any():
+                continue  # the front stands where a fire was known to burn, so the head did not cross it
+            in_view = contains_xy(Polygon(to_m(old.footprint)).buffer(0), front_x, front_y)
+            if not in_view.any():
                 continue
-            advance = along(head) - max(along(p) for ring in old.rings[track_id] for p in ring)
+            old_head = max(along(p) for ring in old.rings[track_id] for p in ring)
+            advance = max(along(p) for p, seen in zip(front, in_view) if seen) - old_head
             if advance >= self.min_advance_m:
                 return min(advance / elapsed, self.max_speed_ms)
         return None
@@ -138,10 +170,7 @@ class SpreadObserver:
             return None
         latest = self._snapshots[-1]
         lon0, lat0 = latest.rings[track_id][0][0]
-        lon_scale = max(0.1, math.cos(math.radians(lat0))) * _METERS_PER_DEG
-
-        def to_m(ring: Sequence[LonLat]) -> List[Tuple[float, float]]:
-            return [((lon - lon0) * lon_scale, (lat - lat0) * _METERS_PER_DEG) for lon, lat in ring]
+        to_m = _local_metres(lon0, lat0)
 
         outline = unary_union([Polygon(to_m(r)).buffer(0) for r in latest.rings[track_id] if len(r) >= 4])
         if outline.is_empty:
@@ -178,7 +207,6 @@ class SpreadObserver:
         reach = max(self.edge_margin_m / 2.0, boundary.length / 1000.0)
 
         def is_quiet(latitude: float, longitude: float) -> bool:
-            here = points((longitude - lon0) * lon_scale, (latitude - lat0) * _METERS_PER_DEG)
-            return bool(distance(here, quiet_points) <= reach)
+            return bool(distance(points(*to_m([(longitude, latitude)])), quiet_points) <= reach)
 
         return is_quiet

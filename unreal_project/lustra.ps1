@@ -6,13 +6,19 @@ Everything Lustra needs on the Unreal PC, without clicking through the editor.
   .\lustra.ps1 build   only build the level again, after changing it
   .\lustra.ps1 check   start the level if needed, check it, save sample images
   .\lustra.ps1 run     start the level if needed, then the Lustra app
-  .\lustra.ps1 dataset save training pictures with labels, 2000 or as many as -Pictures says
+  .\lustra.ps1 forecast [-Flights 1] [-Seconds 480] [-Detector labels]
+                       start the level if needed, fly the forecast test and score it
+  .\lustra.ps1 dataset [-Pictures 2000]
+                       start the level if needed, save training pictures with labels
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet("update", "setup", "build", "check", "run", "dataset")][string]$Command,
+    [Parameter(Mandatory)][ValidateSet("update", "setup", "build", "check", "run", "forecast", "dataset")][string]$Command,
     [string]$Branch = "main",
+    [string]$EngineDir,
+    [int]$Flights = 6,
+    [int]$Seconds = 480,
     [int]$Pictures = 2000,
-    [string]$EngineDir
+    [ValidateSet("yolo", "labels")][string]$Detector = "yolo"
 )
 $ErrorActionPreference = "Stop"
 
@@ -150,6 +156,12 @@ try {
         "build" { Build-Level (Get-Editor); Write-Host "Done. Next: .\lustra.ps1 check" }
         "check" { Start-Simulator; Invoke-Python -m lustra.sim.check }
         "run" { Start-Simulator; Invoke-Python main.py }
+        "forecast" {
+            Start-Simulator
+            $out = "captured_images\forecast_{0}_{1:yyyyMMdd_HHmm}" -f $Detector, (Get-Date)
+            Invoke-Python -m lustra.accuracy.sim_forecast_test run $out --first-runs $Flights --seconds $Seconds --detector $Detector
+            Write-Host "Saved in $out"
+        }
         "dataset" { Start-Simulator; Invoke-Python -m lustra.sim.dataset --pictures $Pictures }
     }
 } finally {

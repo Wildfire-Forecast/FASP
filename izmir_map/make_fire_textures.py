@@ -172,11 +172,12 @@ def flame_sheet() -> np.ndarray:
     # A soft, rounded lower edge: the ground under a fire is never a straight line.
     foot = np.clip((up - 9 * across ** 2) / 11, 0, 1)
     sides = np.clip((1 - abs(across)) / 0.12, 0, 1)
+    top = np.clip((FLAME_HEIGHT_PX - up) / 16, 0, 1)
     sheet = np.zeros((len(loops) * FLAME_FRAMES // FLAME_COLUMNS * FLAME_HEIGHT_PX, FLAME_COLUMNS * FLAME_WIDTH_PX, 4), np.uint8)
     for i, view in enumerate(view for loop in loops for view in loop):
         view = cv2.resize(view, (FLAME_WIDTH_PX, FLAME_HEIGHT_PX), interpolation=cv2.INTER_CUBIC).clip(0, 1)
         rgb = view[..., :3] / np.maximum(view[..., 3:], 1e-3)
-        frame = np.dstack([rgb[..., ::-1], view[..., 3] * foot * sides])[::-1]
+        frame = np.dstack([rgb[..., ::-1], view[..., 3] * foot * sides * top])[::-1]
         row, col = (k * size for k, size in zip(divmod(i, FLAME_COLUMNS), (FLAME_HEIGHT_PX, FLAME_WIDTH_PX)))
         sheet[row:row + FLAME_HEIGHT_PX, col:col + FLAME_WIDTH_PX] = np.round(255 * frame.clip(0, 1))
     # The filtered smaller copies of the picture mix in the colour of clear pixels, so give them a flame's.

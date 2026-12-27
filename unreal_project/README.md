@@ -16,9 +16,9 @@ pipeline connects to it and gets stereo images, true depth and fire segmentation
    ```
 
 This downloads the plugin (515 MB) into the project unless the engine already has
-it, installs the Python packages into `.venv`, imports the models from
-`assets_new` and builds the level `Content/Lustra/LustraWorld`. It needs no
-administrator rights. If Unreal isn't in the launcher's install list, add
+it, installs the Python packages into `.venv`, makes the models of the
+[Izmir map](../izmir_map/README.md) and builds the level `Content/Lustra/LustraWorld`,
+with about a million trees, shrubs and tufts of grass. It needs no administrator rights. If Unreal isn't in the launcher's install list, add
 `-EngineDir "D:\UE_5.8"`.
 
 ## Running
@@ -26,7 +26,11 @@ administrator rights. If Unreal isn't in the launcher's install list, add
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\lustra.ps1 check   # test the setup, save sample images
 powershell -ExecutionPolicy Bypass -File .\lustra.ps1 run     # start Lustra
+powershell -ExecutionPolicy Bypass -File .\lustra.ps1 build   # build the level again after a change
 ```
+
+Without git, `lustra.ps1 update` fetches the latest code (add a branch name for
+another branch than `main`).
 
 Fires spread with the wind by default. `python main.py --help` lists the options
 for wind, seed and fires that stay put. The true outlines are logged to
@@ -35,15 +39,36 @@ for wind, seed and fires that stay put. The true outlines are logged to
 Both commands start the level when it isn't running. Click the Lustra window before using
 the keyboard controls.
 
-## Using another level
+The fires burn for up to three simulated hours. At the default wind they are still
+inside the map after an hour, so 15, 30 and 60 minute forecasts can be scored.
 
-Any level works if the project has the `SM_LustraFire` mesh in it and the level has:
+## Using another place
 
-- a Player Start with open ground below it, which becomes Lustra's (0, 0, 0)
-- the game mode `AirSimGameMode` (the default in this project)
+Change `ORIGIN_LAT` and `ORIGIN_LON` in `lustra/world/terrain.py`, check that the
+addresses in `izmir_map/download.py` cover the new place, run it, then run
+`lustra.ps1 build`. The plants are those of the Aegean coast.
 
 Lustra's x axis (east) is Unreal's Y, and its y axis (north) is Unreal's X.
-Landscape and foliage actors work, but don't show up in segmentation images.
+
+## Changing the fires
+
+| To change | Edit | Rebuild the level? |
+|---|---|---|
+| Where fires start | `FIRE_SPAWN_SPECS` in `lustra/accuracy/ground_truth.py` | No |
+| How fast they spread and how long they burn | `_WIND_SHARE` and `_FLAMING_S` in `lustra/world/fires.py` | No |
+| Shape of the flames and smoke | `flames` and `smoke` in `lustra/world/models.py` | Yes |
+| Their colours, movement and transparency | `flame_material` and `smoke_material` in `unreal_project/Scripts/build_level.py` | Yes |
+| Their pictures | `izmir_map/make_fire_textures.py`, then run it | Yes |
+
+Run `lustra.ps1 check` afterwards. It compares the fire labels with the picture and
+measures the speed with fires that have burned for up to an hour.
+
+## Fire labels
+
+The plugin's segmentation images leave out foliage, so they would call a fire
+visible even when trees hide it. `lustra/sim/fire_mask.py` works out the label from
+the flames' positions and Unreal's depth image instead. Smoke is not taken into
+account: a fire behind thick smoke counts as visible.
 
 ## How it fits together
 
@@ -52,7 +77,10 @@ Landscape and foliage actors work, but don't show up in segmentation images.
 | `lustra/sim/unreal.py` | Moves the camera, fetches frames, spawns fires |
 | `lustra/sim/frames.py` | Converts between Lustra's and the plugin's axes |
 | `lustra/sim/config.py` | Camera setup, and the plugin's `settings.json` made from it |
-| `lustra/world/layout.py` | Seeded positions of ground, vegetation and flames |
-| `lustra/world/fires.py` | How the fires spread, and their true outlines |
+| `lustra/sim/fire_mask.py` | Which pixels show fire |
+| `lustra/world/terrain.py` | The ground: heights, cover, ray casting |
+| `lustra/world/plants.py` | Where the trees, shrubs and grass stand |
+| `lustra/world/models.py` | The models, built in code |
+| `lustra/world/fires.py` | How the fires spread over the terrain, and their true outlines |
 | `lustra/accuracy/ground_truth.py` | Where the fires start |
 | `unreal_project/Scripts/build_level.py` | Builds the level inside the editor |

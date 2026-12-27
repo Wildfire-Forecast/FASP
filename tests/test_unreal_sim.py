@@ -17,9 +17,12 @@ from lustra.sim.check import world_points
 from lustra.sim.config import airsim_settings
 from lustra.vision.camera import get_parallel_stereo_views
 from lustra.vision.stereo import StereoProcessor
-from lustra.world.fires import SpreadingFires, StaticFires, Wind
-from lustra.world.glb import export_all, load_models
-from lustra.world.layout import FLAME_ASSET, FLAME_HALF_WIDTH_M, Flame, biome_layout, dry_ground
+from lustra.sim.fire_mask import fire_ids
+from lustra.world.fires import BurningScene, Fires, FlameBlock, Wind, slope_factor
+from lustra.world.glb import build_glb
+from lustra.world.models import all_models, pine
+from lustra.world.plants import place_plants
+from lustra.world.terrain import BUILT, FOREST, GRASS, Terrain, flat, load_izmir
 from lustra.accuracy.ground_truth import FIRE_SPAWN_SPECS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,43 +61,52 @@ def sim(start_unreal):
     return sim
 
 
-def fire_points(sim, frame, fire_id, eye, target):
-    left_eye, _, left_target, _ = get_parallel_stereo_views(eye, target, UP, CAMERA.baseline_m)
-    return world_points(frame.left_depth_m, CAMERA, left_eye, left_target)[frame.left_fire_ids == fire_id]
+def scene(*blocks):
+    return BurningScene({(0, i): block for i, block in enumerate(blocks)}, {}, {})
+
+
+def hillside():
+    """The fake level's ground: 0.15 m higher for every metre east."""
+    ground = flat()
+    line = np.arange(ground.cover.shape[0]) * ground.cell_m - ground.half_size_m
+    return Terrain(np.tile(0.15 * line, (len(line), 1)), ground.canopy_m, ground.cover, ground.cell_m)
+
+
+def looks_like_fire(bgr):
+    return (bgr[..., 2] > 245) & (bgr[..., 0] < 5)
 
 
 def test_finds_the_ground_below_the_player_start(sim):
-    assert sim.ground_down_m == pytest.approx(2.0, abs=0.01)
+    assert sim.ground_down_m == pytest.approx(2.0, abs=0.05)
 
 
 # Looking north, east, south-west and up a diagonal: a swapped or mirrored axis fails at least one.
-@pytest.mark.parametrize("eye", [(30, -20, 15), (0, 10, 15), (60, 40, 15), (10, -15, 25)])
+@pytest.mark.parametrize("eye", [(30, -30, 25), (-10, 10, 25), (70, 50, 30), (0, -25, 35)])
 def test_a_fire_appears_where_it_was_placed(sim, eye):
-    fire_xy = np.array([30.0, 10.0])
-    fire_id = sim.add_flames(0, [Flame((*fire_xy, 0.0), 0.3, 6.0)])
-    eye, target = np.array(eye, dtype=float), np.array([*fire_xy, 2.0])
+    ground = hillside()
+    sim.show(scene(FlameBlock(2, (30.0, 10.0, ground.height(30.0, 10.0)), 0.3, 8.0)))
+    eye, target = np.array(eye, dtype=float), np.array([30.0, 10.0, 6.0])
     frame = sim.capture(eye, target)
+    seen, labelled = looks_like_fire(frame.left_bgr), frame.left_fire_ids == 2
+    assert seen.sum() > 500
+    # The fake flame is a cylinder and the label a picture of flames, so they only roughly agree.
+    assert (seen & labelled).sum() > 0.6 * labelled.sum()
+    assert (seen & labelled).sum() > 0.35 * seen.sum()
+    assert set(np.unique(frame.left_fire_ids)) == {-1, 2}
 
-    points = fire_points(sim, frame, fire_id, eye, target)
-    assert len(points) > 100
-    assert np.hypot(*(points[:, :2] - fire_xy).T).max() < 6.0 * 0.31 + 0.05
-    assert points[:, 2].min() > -0.05
-    # The rest of the lower half of the image is ground at z = 0.
     left_eye, _, left_target, _ = get_parallel_stereo_views(eye, target, UP, CAMERA.baseline_m)
-    ground = world_points(frame.left_depth_m, CAMERA, left_eye, left_target)[200:][frame.left_fire_ids[200:] == -1]
-    assert np.abs(ground[:, 2]).max() < 0.01
+    points = world_points(frame.left_depth_m, CAMERA, left_eye, left_target)[240:]
+    assert np.abs(points[..., 2] - ground.height(points[..., 0], points[..., 1])).max() < 0.05
 
 
 def test_images_are_bgr_and_sky_has_no_depth(sim):
-    sim.add_flames(0, [Flame((20.0, 0.0, 0.0), 0.0, 8.0)])
-    frame = sim.capture((0.0, 0.0, 3.0), (20.0, 0.0, 3.0))
-    blue, _, red = frame.left_bgr[frame.left_fire_ids >= 0].mean(axis=0)
-    assert red > 200 and blue < 10
+    sim.show(scene(FlameBlock(0, (30.0, 0.0, 4.5), 0.0, 10.0)))
+    frame = sim.capture((-10.0, 0.0, 12.0), (30.0, 0.0, 12.0))
+    assert looks_like_fire(frame.left_bgr).sum() > 100
     assert np.isinf(frame.left_depth_m[0]).all()
 
 
 def test_stereo_depth_matches_true_depth(sim):
-    sim.add_flames(0, [Flame((0.0, 25.0, 0.0), 0.0, 10.0)])
     frame = sim.capture((0.0, 0.0, 12.0), (0.0, 25.0, 0.0))
     focal = CAMERA.width / 2 / np.tan(np.deg2rad(CAMERA.fov_deg) / 2)
     _, depth, valid_ratio, _, _ = StereoProcessor(focal, CAMERA.baseline_m).compute_depth_and_visuals(
@@ -104,27 +116,39 @@ def test_stereo_depth_matches_true_depth(sim):
     assert np.nanmedian(error) < 1.0
 
 
-@pytest.mark.parametrize("first_index, other_index", [(1, 10), (0, 5)])
-def test_fires_keep_separate_ids_as_they_grow(sim, first_index, other_index):
-    first = sim.add_flames(first_index, [Flame((-5.0, 30.0, 0.0), 0.0, 5.0)])
-    other = sim.add_flames(other_index, [Flame((5.0, 30.0, 0.0), 0.0, 5.0)])
-    before = sim.capture((0.0, 0.0, 15.0), (0.0, 30.0, 0.0)).left_fire_ids
-    assert sim.add_flames(first_index, [Flame((-9.0, 30.0, 0.0), 0.0, 5.0)]) == first
-    after = sim.capture((0.0, 0.0, 15.0), (0.0, 30.0, 0.0)).left_fire_ids
-    assert (after == first).sum() > 1.5 * (before == first).sum()
-    assert (after == other).sum() == (before == other).sum() > 0
+def test_the_level_follows_the_burning_scene(sim):
+    block = FlameBlock(0, (0.0, 30.0, 0.0), 0.0, 8.0)
+    first = BurningScene({(1, 1): block, (1, 2): block}, {(0, 0): (0.0, 30.0, 0.0)}, {})
+    sim.show(first)
+    assert len(sim.client.simListSceneObjects("LustraFire_.*")) == 3
+    sim.show(BurningScene({(1, 2): block}, {}, {(0, 0): (0.0, 30.0, 0.0)}))
+    left = sim.client.simListSceneObjects("LustraFire_.*")
+    assert sorted(name.split("_")[1] for name in left) == ["flames", "scorched"]
 
 
 def test_reconnecting_removes_fires_from_an_earlier_run(start_unreal):
     port = start_unreal()
     crashed = UnrealSim(CAMERA, port=port)
     crashed.connect()
-    crashed.add_flames(0, [Flame((0.0, 30.0, 0.0), 0.0, 5.0)])
+    crashed.show(scene(FlameBlock(0, (0.0, 30.0, 0.0), 0.0, 8.0)))
 
     sim = UnrealSim(CAMERA, port=port)
     sim.connect()
-    fire_id = sim.add_flames(0, [Flame((50.0, 0.0, 0.0), 0.0, 5.0)])
-    assert not (sim.capture((0.0, 0.0, 15.0), (0.0, 30.0, 0.0)).left_fire_ids == fire_id).any()
+    frame = sim.capture((0.0, 0.0, 15.0), (0.0, 30.0, 0.0))
+    assert not looks_like_fire(frame.left_bgr).any()
+    assert (frame.left_fire_ids == -1).all()
+
+
+def test_flames_behind_something_are_not_labelled():
+    eye, target = np.array([0.0, 0.0, 5.0]), np.array([0.0, 50.0, 5.0])
+    block = FlameBlock(0, (0.0, 50.0, 0.0), 0.0, 10.0)
+    open_view = np.full((320, 320), 400.0, np.float32)
+    trees_in_front = open_view.copy()
+    trees_in_front[:, :160] = 20.0
+    free = fire_ids([block], open_view, eye, target, UP, 277.0) == 0
+    half = fire_ids([block], trees_in_front, eye, target, UP, 277.0) == 0
+    assert free[:, :160].sum() > 100 and half[:, :160].sum() == 0
+    assert (half[:, 160:] == free[:, 160:]).all()
 
 
 def test_rejects_a_level_with_other_camera_settings(start_unreal):
@@ -139,81 +163,138 @@ def test_says_so_when_unreal_is_not_running():
         UnrealSim(CAMERA, port=1).connect()
 
 
+def uniform_forest_hill(rise_to_north):
+    ground = flat(400.0, cover=FOREST)
+    line = np.arange(ground.cover.shape[0]) * ground.cell_m - ground.half_size_m
+    return Terrain(np.tile(rise_to_north * line[:, None], (1, len(line))), ground.canopy_m + 10, ground.cover, ground.cell_m)
+
+
+def test_slopes_change_the_speed_as_published():
+    assert slope_factor(np.array([10.0, 20.0, 0.0])) == pytest.approx([2.0, 4.0, 1.0])
+    assert slope_factor(np.array([-10.0, -20.0])) == pytest.approx([2 / 3, 4 / 7])
+
+
 def test_spreading_fires_grow_downwind():
-    fires = SpreadingFires(FIRE_SPAWN_SPECS[2:], Wind(4.0, from_deg=270.0))  # wind from the west
-    truths = [fires.truth(t)[0] for t in (0, 30, 60, 90)]
+    fires = Fires.spreading(FIRE_SPAWN_SPECS[2:], flat(400.0, cover=FOREST), Wind(4.0, from_deg=270.0))
+    truths = [fires.truth(t)[0] for t in (0, 200, 400, 600)]
     assert all(a.area_m2 < b.area_m2 for a, b in zip(truths, truths[1:]))
     x, y = np.array([p for ring in truths[-1].outlines for p in ring]).T
     start_x, start_y = FIRE_SPAWN_SPECS[2].center_xy
     assert x.max() - start_x > 2 * (start_x - x.min())
-    head_speed = (x.max() - start_x - 4.0) / 90.0
-    assert 0.2 * fires.head_speed_ms < head_speed <= 1.4 * fires.head_speed_ms
+    # Forest: a tenth of the 10 m wind speed.
+    assert (x.max() - start_x - 6.0) / 600.0 == pytest.approx(0.4, rel=0.25)
 
 
-def test_true_outline_encloses_the_burned_area_and_the_flames():
-    import cv2
-
-    fires = SpreadingFires(FIRE_SPAWN_SPECS[:1], Wind(4.0, from_deg=200.0))
-    flames = fires.new_flames(30)[0] + fires.new_flames(60)[0]
-    assert fires.new_flames(60) == [[]]
-    truth = fires.truth(60)[0]
-    rings = [np.array(ring, dtype=np.float32) for ring in truth.outlines]
-    assert sum(cv2.contourArea(r) for r in rings) == pytest.approx(truth.area_m2, rel=0.1)
-    assert all(any(cv2.pointPolygonTest(r, f.position[:2], False) >= 0 for r in rings) for f in flames)
+def test_fires_run_uphill_faster_than_downhill():
+    ring = Fires.spreading(FIRE_SPAWN_SPECS[2:], uniform_forest_hill(0.2), Wind(1.0, from_deg=270.0)).truth(1200)[0].outlines
+    y = np.array([p for r in ring for p in r])[:, 1] - FIRE_SPAWN_SPECS[2].center_xy[1]
+    assert y.max() > 1.8 * -y.min()
 
 
-def test_fires_that_meet_do_not_overlap():
-    fires = SpreadingFires(FIRE_SPAWN_SPECS, Wind(8.0, from_deg=270.0))
-    everything = fires.truth(1e6)
-    assert sum(t.area_m2 for t in everything) == pytest.approx((fires._cells_per_side * 2.0) ** 2)
+def test_fires_keep_apart_and_their_flames_go_out():
+    fires = Fires.spreading(FIRE_SPAWN_SPECS, flat(400.0, cover=GRASS), Wind(4.0, 270.0))
+    truths = fires.truth(300)
+    assert sum(t.area_m2 for t in truths) == (fires.arrival_s <= 300).sum() * 16.0
+    burning = fires.scene(300, (0.0, 0.0), 1000.0, 1000.0)
+    assert {b.fire_index for b in burning.flames.values()} <= {0, 1, 2}
+    # Only the front burns; the ground behind it is black.
+    assert 0 < len(burning.flames) * 64 < 0.6 * sum(t.area_m2 for t in truths)
+    assert len(burning.scorched) * 256 > 0.5 * sum(t.area_m2 for t in truths)
+    near = fires.scene(300, (0.0, 0.0), 50.0, 50.0)
+    assert set(near.flames) < set(burning.flames)
 
 
-def test_static_flames_stay_inside_the_true_radius():
-    fires = StaticFires(FIRE_SPAWN_SPECS)
-    flames_by_fire = fires.new_flames(0)
-    assert fires.new_flames(100) == [[], [], []]
-    for spec, flames in zip(FIRE_SPAWN_SPECS, flames_by_fire):
-        assert len(flames) == spec.flame_count
-        for flame in flames:
-            assert np.hypot(*(np.array(flame.position[:2]) - spec.center_xy)) + flame.scale * 0.31 <= spec.radius_m
+def test_static_fires_stay_put():
+    fires = Fires.static(FIRE_SPAWN_SPECS, flat(400.0), Wind(4.0, 270.0))
+    for spec, now, later in zip(FIRE_SPAWN_SPECS, fires.truth(0), fires.truth(5000)):
+        assert now == later
+        assert now.radius_m == pytest.approx(spec.radius_m, rel=0.1)
+    assert fires.scene(0, (0, 0), 500, 500) == fires.scene(5000, (0, 0), 500, 500)
 
 
-def test_world_is_repeatable_and_its_dry_patches_match():
-    layout = biome_layout()
-    assert layout == biome_layout() != biome_layout(seed=1)
-    is_dry = dry_ground()
-    ground = {p.position[:2]: p.asset for p in layout if p.asset in ("SM_LustraGrass", "SM_LustraDirt")}
-    assert len(ground) == 2500
-    assert all((asset == "SM_LustraDirt") == is_dry(x + 1.5, y - 1.5) for (x, y), asset in ground.items())
-    assert {p.asset for p in layout} <= set(load_models(str(ROOT / "assets_new")))
+def test_the_same_seed_gives_the_same_fire():
+    a, b, c = (Fires.spreading(FIRE_SPAWN_SPECS, flat(256.0), Wind(4.0, 270.0), seed) for seed in (1, 1, 2))
+    assert (a.arrival_s == b.arrival_s).all() and not (a.arrival_s == c.arrival_s).all()
 
 
-def test_models_export_upright_centred_and_in_metres(tmp_path):
-    paths = export_all(str(ROOT / "assets_new"), str(tmp_path))
-    data = Path(paths[FLAME_ASSET]).read_bytes()
-    magic, _, length = struct.unpack_from("<4sII", data)
-    assert magic == b"glTF" and length == len(data)
-    json_length, = struct.unpack_from("<I", data, 12)
-    gltf = json.loads(data[20:20 + json_length])
-    position = gltf["accessors"][gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]
-    # glTF is y-up, and its z axis holds Lustra's x (see glb._to_gltf_axes).
-    assert position["min"][1] == pytest.approx(0.0, abs=0.01)
-    assert position["max"][1] == pytest.approx(0.84, abs=0.01)
-    assert position["max"][2] == pytest.approx(FLAME_HALF_WIDTH_M, abs=0.01)
-    assert position["min"][2] == pytest.approx(-FLAME_HALF_WIDTH_M, abs=0.01)
+def test_a_fire_can_spread_for_an_hour_inside_the_map():
+    ground = load_izmir()
+    fires = Fires.spreading(FIRE_SPAWN_SPECS, ground, Wind(4.0, 270.0))
+    early, late = (sum(t.area_m2 for t in fires.truth(s)) for s in (1800, 3600))
+    assert late > 1.5 * early
+    ring = np.array([p for t in fires.truth(3600) for r in t.outlines for p in r])
+    assert np.abs(ring).max() < ground.half_size_m - 50
+
+
+def test_rays_meet_the_real_ground():
+    ground = load_izmir()
+    assert ground.height(0.0, 0.0) == pytest.approx(0.0, abs=1e-9)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        eye = np.array([*rng.uniform(-1500, 1500, 2), 0.0])
+        eye[2] = ground.height(*eye[:2]) + 60.0
+        hit = ground.intersect_ray(eye, np.array([*rng.normal(0, 1, 2), -0.7]))
+        assert hit[2] == pytest.approx(ground.height(*hit[:2]), abs=0.01)
+    assert ground.intersect_ray(eye, np.array([0.0, 0.0, 1.0])) is None
+
+
+def test_plants_stand_on_the_ground_where_they_belong():
+    ground = load_izmir()
+    plants = place_plants(ground)
+    for name, group in plants.items():
+        x, y, z = group.positions.T
+        assert np.abs(z - ground.height(x, y)).max() < 1e-6
+        assert np.hypot(x, y).min() > 9.9
+        cover = ground.cover_at(x, y)
+        assert not (cover == BUILT).any()
+        if "Pine" in name:
+            assert (cover == FOREST).all()
+
+
+def test_models_face_outwards_and_survive_the_trip_to_glb():
+    ground = load_izmir()
+    models = all_models(ground)
+    tile = models["SM_LustraGround_3_3"][0]
+    corners = tile.positions[tile.triangles]
+    assert (np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])[:, 2] > 0).all()
+    assert np.allclose(tile.positions[:, 2], ground.height(tile.positions[:, 0], tile.positions[:, 1]))
+
+    tree = pine(0, 0)
+    data = build_glb("Tree", tree)
+    length = struct.unpack_from("<I", data, 12)[0]
+    gltf = json.loads(data[20:20 + length])
+    binary = data[28 + length:]
+    for part, primitive in zip(tree, gltf["meshes"][0]["primitives"]):
+        def read(accessor, dtype, width):
+            a = gltf["accessors"][accessor]
+            view = gltf["bufferViews"][a["bufferView"]]
+            return np.frombuffer(binary, dtype, a["count"] * width, view["byteOffset"]).reshape(a["count"], width)
+
+        # glTF's (x, y, z) is (north, up, east).
+        north, up, east = read(primitive["attributes"]["POSITION"], "<f4", 3).T
+        assert np.allclose(np.column_stack([east, north, up]), part.positions, atol=1e-4)
+        assert gltf["accessors"][primitive["indices"]]["count"] == 3 * len(part.triangles)
+
+
+def test_the_forecast_reads_the_slope_the_fire_burns_on():
+    from lustra.world.terrain import ForecastTerrain
+    sample = ForecastTerrain(uniform_forest_hill(0.2), lambda lon, lat: (lon, lat)).get(0.0, 0.0)
+    assert sample.slope_deg == pytest.approx(np.degrees(np.arctan(0.2)))
+    assert sample.aspect_deg == pytest.approx(180.0)  # rises to the north, so it faces south
 
 
 def test_view_for_spread_reaches_past_the_map_decay_cap():
     from lustra.app import LustraApp
 
     app = object.__new__(LustraApp)
+    app.terrain = flat(1000.0)
     app.width = app.height = 640
     app.fx = app.fy = app.cx = app.cy = 320.0
-    app.current_left_eye, app.current_left_target = np.array([0.0, 0.0, 60.0]), np.array([0.0, 20.0, 0.0])
+    app.current_left_eye, app.current_left_target = np.array([0.0, 0.0, 80.0]), np.array([0.0, 80.0, 0.0])
     app.cam_up = UP
-    for height, reach in ((60.0, 100.0), (18.0, 45.0)):
+    for height, reach in ((80.0, 190.0), (60.0, 150.0)):
         app.drone_height_m = height
         decay, _ = app.compute_camera_footprint()
         view, _ = app.compute_camera_footprint(max_range_m=np.inf)
-        assert max(np.hypot(*p) for p in decay) <= 45.01
+        assert max(np.hypot(*p) for p in decay) <= 150.01
         assert max(np.hypot(*p) for p in view) >= reach - 0.01

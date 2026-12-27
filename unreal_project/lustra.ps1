@@ -1,12 +1,15 @@
 <#
 Everything Lustra needs on the Unreal PC, without clicking through the editor.
 
+  .\lustra.ps1 update  replace the code with the latest from GitHub, for a PC without git
   .\lustra.ps1 setup   install the plugin and Python packages, and build the level (once)
+  .\lustra.ps1 build   only build the level again, after changing it
   .\lustra.ps1 check   start the level if needed, check it, save sample images
   .\lustra.ps1 run     start the level if needed, then the Lustra app
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet("setup", "check", "run")][string]$Command,
+    [Parameter(Mandatory)][ValidateSet("update", "setup", "build", "check", "run")][string]$Command,
+    [string]$Branch = "main",
     [string]$EngineDir
 )
 $ErrorActionPreference = "Stop"
@@ -38,6 +41,21 @@ function Get-Editor {
     $editor = Join-Path (Find-Engine) "Engine\Binaries\Win64\UnrealEditor.exe"
     if (-not (Test-Path $editor)) { throw "No Unreal editor at $editor" }
     return $editor
+}
+
+function Update-Code {
+    $download = Join-Path $Saved "update"
+    Remove-Item $download -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $download | Out-Null
+    $zip = Join-Path $download "code.zip"
+    $url = "https://github.com/Wildfire-Forecast/FASP/archive/refs/heads/$Branch.zip"
+    curl.exe --fail --silent --show-error --location --output $zip $url
+    if ($LASTEXITCODE -ne 0) { throw "Could not download $url" }
+    Expand-Archive $zip $download -Force
+    $code = Get-ChildItem $download -Directory | Select-Object -First 1
+    Copy-Item (Join-Path $code.FullName "*") $RepoRoot -Recurse -Force
+    Remove-Item $download -Recurse -Force
+    Write-Host "The code is now the latest of branch $Branch."
 }
 
 function Install-Plugin {
@@ -88,9 +106,33 @@ function Start-Simulator {
     }
 }
 
+function Stop-Simulator {
+    $running = Get-CimInstance Win32_Process -Filter "Name = 'UnrealEditor.exe'" |
+        Where-Object { $_.CommandLine -like "*LustraSim.uproject*" }
+    foreach ($process in $running) {
+        Stop-Process -Id $process.ProcessId -Force
+        Wait-Process -Id $process.ProcessId -ErrorAction SilentlyContinue
+    }
+}
+
+function Build-Level($editor) {
+    Stop-Simulator
+    Invoke-Python -W ignore::RuntimeWarning -m lustra.sim.config $Settings
+    $files = Join-Path $Saved "level"
+    Invoke-Python -m lustra.world.export $files
+    Write-Host "Building the level in Unreal. The editor opens and closes by itself."
+    $result = Join-Path $Saved "lustra_build_result.txt"
+    Remove-Item $result -ErrorAction SilentlyContinue
+    $script = Join-Path $PSScriptRoot "Scripts\build_level.py"
+    Start-Process $editor -Wait -ArgumentList @("`"$Project`"", "-ExecutePythonScript=`"$script`"")
+    $text = if (Test-Path $result) { Get-Content $result -Raw } else { "The editor closed early. See $Saved\Logs\LustraSim.log" }
+    if ($text.Trim() -ne "OK") { throw "Building the level failed:`n$text" }
+}
+
 Push-Location $RepoRoot
 try {
     switch ($Command) {
+        "update" { Update-Code }
         "setup" {
             $editor = Get-Editor
             New-Item -ItemType Directory -Force $Saved | Out-Null
@@ -100,17 +142,10 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw "Could not create .venv. Is Python 3 installed?" }
             }
             Invoke-Python -m pip install -r requirements.txt
-            Invoke-Python -W ignore::RuntimeWarning -m lustra.sim.config $Settings
-
-            Write-Host "Building the level in Unreal. The editor opens and closes by itself."
-            $result = Join-Path $Saved "lustra_build_result.txt"
-            Remove-Item $result -ErrorAction SilentlyContinue
-            $script = Join-Path $PSScriptRoot "Scripts\build_level.py"
-            Start-Process $editor -Wait -ArgumentList @("`"$Project`"", "-ExecutePythonScript=`"$script`"")
-            $text = if (Test-Path $result) { Get-Content $result -Raw } else { "The editor closed early. See $Saved\Logs\LustraSim.log" }
-            if ($text.Trim() -ne "OK") { throw "Building the level failed:`n$text" }
+            Build-Level $editor
             Write-Host "Done. Next: .\lustra.ps1 check"
         }
+        "build" { Build-Level (Get-Editor); Write-Host "Done. Next: .\lustra.ps1 check" }
         "check" { Start-Simulator; Invoke-Python -m lustra.sim.check }
         "run" { Start-Simulator; Invoke-Python main.py }
     }

@@ -17,7 +17,7 @@ VEHICLE_NAME = "Lustra"
 LEFT_CAMERA = "stereo_left"
 RIGHT_CAMERA = "stereo_right"
 
-SCENE, DEPTH_PLANAR, SEGMENTATION = 0, 1, 5
+SCENE, DEPTH_PLANAR = 0, 1
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ def airsim_settings(camera: StereoCameraConfig) -> dict:
 
     def mounted(y_right_m: float) -> dict:
         return {
-            "CaptureSettings": [capture(t) for t in (SCENE, DEPTH_PLANAR, SEGMENTATION)],
+            "CaptureSettings": [capture(t) for t in (SCENE, DEPTH_PLANAR)],
             "X": 0.0, "Y": y_right_m, "Z": 0.0,
             "Pitch": 0.0, "Roll": 0.0, "Yaw": 0.0,
         }
@@ -56,6 +56,8 @@ def airsim_settings(camera: StereoCameraConfig) -> dict:
     return {
         "SettingsVersion": 2.0,
         "SimMode": "ComputerVision",
+        # Not used, and the level has a lot in it to label.
+        "InitialInstanceSegmentation": False,
         "Vehicles": {
             VEHICLE_NAME: {
                 "VehicleType": "ComputerVision",

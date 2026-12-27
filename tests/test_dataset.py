@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from lustra.sim import dataset
-from lustra.sim.dataset import AREAS, IGNORE, Recorder, draw_preview, in_area, label_images, make_scene, pick_sun
+from lustra.sim.dataset import AREAS, IGNORE, Recorder, draw_preview, flames_seen, in_area, label_images, make_scene, pick_sun
 from lustra.sim.labels import Labels
 from lustra.sim.unreal import LEVEL_VISIBILITY_M
 from lustra.world.terrain import flat, load_izmir
@@ -65,6 +65,8 @@ def test_records_and_goes_on(sim, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(dataset.time, "sleep", lambda s: None)
     # Every plant of a whole map takes long to place, and isn't tested here.
     monkeypatch.setattr(dataset, "Labeller", FakeLabeller)
+    # The stand-in's flames are plain cylinders, not the ones in the labels.
+    monkeypatch.setattr(dataset, "MIN_FLAMES_SEEN", 0)
     out = str(tmp_path / "set")
     Recorder(sim, terrain, out, seed=0).record(2)
     Recorder(sim, terrain, out, seed=0).record(5)
@@ -77,6 +79,16 @@ def test_records_and_goes_on(sim, tmp_path, monkeypatch):  # noqa: F811
     assert draw_preview(out)
     with pytest.raises(SystemExit):
         Recorder(sim, terrain, out, seed=1).prepare()
+
+
+def test_notices_flames_missing_from_the_picture():
+    empty = np.zeros((100, 100), bool)
+    labels = Labels(~empty, empty, empty, empty, empty.astype(np.uint8))
+    picture = np.full((100, 100, 3), 60, np.uint8)
+    assert flames_seen(labels, picture) == 0
+    picture[:50] = (20, 140, 250)
+    assert flames_seen(labels, picture) == pytest.approx(0.5)
+    assert flames_seen(Labels(empty, empty, empty, empty, labels.fuel), picture) == 1
 
 
 class FakeLabeller:

@@ -32,9 +32,11 @@ import numpy as np
 
 from ..accuracy.ground_truth import FireSpawnSpec
 from ..config import get_project_paths
-from ..world.fires import IGNITION_RADIUS_M, BurningScene, Fires, Wind
+from ..world.fires import IGNITION_RADIUS_M, BurningScene, Fires, FlameBlock, Wind
+from ..world.layout import FLAME_HEIGHTS_M
 from ..world.terrain import FOREST, GRASS, ORIGIN_LAT, SHRUB, Terrain, load_izmir
 from . import SimulatorError, StereoCameraConfig, UnrealSim
+from .check import looks_like_flame
 from .labels import FUELS, Labeller, Labels
 
 IGNORE = 255
@@ -54,6 +56,9 @@ MAX_ASIDE_M = 180.0
 VISIBILITIES_M = (1000.0, 20000.0)
 MIN_SUN_DEG = 15.0
 MAX_TRIES = 30
+# Of the flames in the label, at least this share must have the colours of flames in the picture. Smoke makes some of them paler.
+MIN_FLAMES_SEEN = 0.25
+MIN_FLAME_PIXELS = 2000
 
 
 @dataclass(frozen=True)
@@ -123,6 +128,13 @@ def shows_own_area(split: str, points: np.ndarray, depth_m: np.ndarray) -> bool:
     return bool(in_area(split, near[:, 0], near[:, 1], margin_m=-150.0).all())
 
 
+def flames_seen(labels: Labels, picture: np.ndarray) -> float:
+    """Share of the labelled flames that really are in the picture, or 1 if there are too few to tell."""
+    if labels.flames.sum() < MIN_FLAME_PIXELS:
+        return 1.0
+    return float(looks_like_flame(picture)[labels.flames].mean())
+
+
 def label_images(labels: Labels, on_map: np.ndarray) -> dict:
     """Layers as they are saved, with IGNORE where the answer can't be seen or isn't known."""
     images = {name: layer.astype(np.uint8) for name, layer in labels.layers().items()}
@@ -154,10 +166,22 @@ class Recorder:
         with open(self.index_path, newline="", encoding="utf-8") as f:
             return {int(row["picture"]) for row in csv.DictReader(f)}
 
+    def warm_up(self) -> None:
+        """Look at every kind of flame and at smoke, because Unreal leaves them out until it has prepared them."""
+        flames = {(0, i): FlameBlock(0, (15.0 * i, 0.0, self.terrain.height(15.0 * i, 0.0)), 0.0, height)
+                  for i, height in enumerate(FLAME_HEIGHTS_M)}
+        middle = np.array([7.5 * len(flames), 0.0, self.terrain.height(7.5 * len(flames), 0.0)])
+        self.sim.clear_fires()
+        self.sim.show(BurningScene(flames, {(0, 0): tuple(middle)}, {(0, 0): tuple(middle)}), time_limit_s=60.0)
+        for _ in range(10):
+            self.sim.capture(middle + [0.0, -90.0, 60.0], middle)
+            time.sleep(1.0)
+
     def record(self, pictures: int) -> None:
         done = self.prepare()
-        started, made = time.monotonic(), 0
         try:
+            self.warm_up()
+            started, made = time.monotonic(), 0
             for scene_number in range(math.ceil(pictures / PICTURES_PER_SCENE)):
                 first = scene_number * PICTURES_PER_SCENE
                 todo = [n for n in range(first, min(first + PICTURES_PER_SCENE, pictures)) if n not in done]
@@ -198,6 +222,16 @@ class Recorder:
         on_map = np.ones(found.shape, bool)
         on_map[found] = (np.abs(points[:, :2]) <= self.terrain.half_size_m).all(axis=1)
         labels = self.sim.label(self.labeller, frame)
+        for _ in range(10):
+            seen = flames_seen(labels, frame.left_bgr)
+            if seen >= MIN_FLAMES_SEEN:
+                break
+            time.sleep(1.0)
+            frame = self.sim.capture(eye, target)
+            labels = self.sim.label(self.labeller, frame)
+        else:
+            print(f"Left out picture {number}: only {seen:.0%} of its flames can be seen")
+            return
         images = label_images(labels, on_map)
 
         name = os.path.join(spec.split, f"{number:06d}")
@@ -211,6 +245,7 @@ class Recorder:
             "height_above_ground_m": eye[2] - self.terrain.height(*eye[:2]),
             "fire_age_min": spec.age_s / 60, "wind_ms": spec.wind.speed_10m_ms, "wind_from_deg": spec.wind.from_deg,
             "sun_height_deg": sun_up, "sun_from_deg": sun_from, "visibility_m": visibility,
+            "flames_seen": seen,
             **{f"{layer}_share": getattr(labels, layer).mean() for layer in ("flames", "smoke", "burnt", "dry")},
         }
         row = {key: round(float(value), 4) if isinstance(value, (float, np.floating)) else value for key, value in row.items()}

@@ -11,11 +11,12 @@ import msgpackrpc.error
 import numpy as np
 
 from ..vision.camera import get_parallel_stereo_views
-from ..world.fires import BurningScene, FlameBlock, Wind
+from ..world.fires import BurningScene, Wind
 from ..world.models import flame_model, flame_model_height_m
 from .clock import read_clock
 from .config import LEFT_CAMERA, RIGHT_CAMERA, VEHICLE_NAME, StereoCameraConfig
 from .fire_mask import fire_ids
+from .labels import Labeller, Labels
 from .frames import enu_to_ned, look_at_quaternion, yaw_quaternion
 
 SPAWN_PREFIX = "LustraFire"
@@ -40,6 +41,10 @@ class StereoFrame:
     # Unreal's time, which says what the flames looked like. None if the level has no clock (see lustra.sim.clock);
     # the labels then use the flames' average shape.
     time_s: Optional[float]
+    # Where the left camera was.
+    left_eye: np.ndarray
+    left_target: np.ndarray
+    up: np.ndarray
 
 
 class UnrealSim:
@@ -53,7 +58,16 @@ class UnrealSim:
         self.wind_toward_rad = wind.toward_rad
         # (kind, cell) -> Unreal's name, for everything lustra has put in the level
         self._spawned: Dict[Tuple[str, Tuple[int, int]], str] = {}
-        self._flames: Dict[Tuple[int, int], FlameBlock] = {}
+        # What of the last scene is standing in the level by now.
+        self.shown = BurningScene({}, {}, {})
+
+    @property
+    def smoke_lean(self) -> float:
+        return self.wind_speed_ms / SMOKE_MODEL_WIND_MS
+
+    def label(self, labeller: Labeller, frame: StereoFrame) -> Labels:
+        """Training labels for the left picture of a frame, taken since the level last changed."""
+        return labeller.label(frame, self.shown, self.camera.focal_px, self.camera.max_depth_m, self.wind_toward_rad, self.smoke_lean)
 
     def connect(self) -> None:
         # The timeout covers one call; the first capture compiles shaders.
@@ -89,15 +103,13 @@ class UnrealSim:
         several calls of this method. Flames come first.
         """
         deadline = time.monotonic() + time_limit_s
-        lean = self.wind_speed_ms / SMOKE_MODEL_WIND_MS
         for (kind, cell), name in list(self._spawned.items()):
             if cell not in getattr(scene, kind):
                 if time.monotonic() > deadline:
                     return
                 self.client.simDestroyObject(name)
                 del self._spawned[kind, cell]
-                if kind == "flames":
-                    del self._flames[cell]
+                del getattr(self.shown, kind)[cell]
 
         for cell, block in scene.flames.items():
             if time.monotonic() > deadline:
@@ -106,9 +118,9 @@ class UnrealSim:
                 asset = flame_model(block.height_m)
                 stretch = block.height_m / flame_model_height_m(asset)
                 self._spawn("flames", cell, asset, block.position, block.yaw_rad, (1.0, 1.0, stretch))
-                self._flames[cell] = block
+                self.shown.flames[cell] = block
         for kind, asset, yaw_rad, scale in (
-            ("smoke", "SM_LustraSmoke", self.wind_toward_rad, (1.0, lean, 1.0)),
+            ("smoke", "SM_LustraSmoke", self.wind_toward_rad, (1.0, self.smoke_lean, 1.0)),
             ("scorched", "BP_LustraScorch", 0.0, (1.0, 1.0, 1.0)),
         ):
             for cell, position in getattr(scene, kind).items():
@@ -116,6 +128,7 @@ class UnrealSim:
                     return
                 if (kind, cell) not in self._spawned:
                     self._spawn(kind, cell, asset, position, yaw_rad, scale)
+                    getattr(self.shown, kind)[cell] = position
 
     def _spawn(self, kind: str, cell, asset: str, position, yaw_rad: float, scale) -> None:
         name = self.client.simSpawnObject(
@@ -141,7 +154,7 @@ class UnrealSim:
         for name in self.client.simListSceneObjects(f"{SPAWN_PREFIX}_.*"):
             self.client.simDestroyObject(name)
         self._spawned.clear()
-        self._flames.clear()
+        self.shown = BurningScene({}, {}, {})
 
     def capture(self, eye, target) -> StereoFrame:
         """Move the camera rig to eye (midpoint of the stereo pair) and take one frame."""
@@ -184,10 +197,10 @@ class UnrealSim:
             right_bgr=_rgb_image(right)[:, :, ::-1].copy(),
             left_depth_m=depth_m,
             left_fire_ids=fire_ids(
-                self._flames.values(), np.minimum(raw_depth_m, self.camera.max_depth_m), left_eye, left_target, up,
+                self.shown.flames.values(), np.minimum(raw_depth_m, self.camera.max_depth_m), left_eye, left_target, up,
                 self.camera.focal_px, time_s
             ),
-            time_s=time_s,
+            time_s=time_s, left_eye=left_eye, left_target=left_target, up=up,
         )
 
     def _check_camera_positions(self, left_eye, right_eye, left, right) -> None:

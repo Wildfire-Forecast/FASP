@@ -8,6 +8,8 @@ SCORCH_BLOCK_M = 16.0
 FLAME_HEIGHTS_M = (1.5, 2.5, 4.0, 6.5, 10.0, 15.0, 22.0, 32.0)
 # flame.png: this many different flames, each a loop of FLAME_FRAMES pictures, FLAME_COLUMNS to a row.
 FLAME_VARIANTS, FLAME_FRAMES, FLAME_COLUMNS = 4, 64, 32
+# A puff of smoke rises, drifts, grows and fades in this time, over and over.
+SMOKE_LIFE_S = 26.0
 # Kept free of trees: Lustra measures the ground height here.
 CLEARING_RADIUS_M = 10.0
 # The level is built with this seed.

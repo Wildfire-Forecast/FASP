@@ -69,18 +69,18 @@ def card_opacity(card: FlameCard, model_height_m: float, time_s: Optional[float]
 def fire_ids(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, target, up, focal_px: float,
              time_s: Optional[float] = None) -> np.ndarray:
     """Index of the visible fire per pixel, -1 where there is none."""
-    opacity, ids = visible_flames(blocks, depth_m, eye, target, up, focal_px, time_s)
+    opacity, ids, _ = visible_flames(blocks, depth_m, eye, target, up, focal_px, time_s)
     return np.where(opacity >= MIN_OPACITY, ids, -1)
 
 
 def visible_flames(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, target, up, focal_px: float,
-                   time_s: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
-    """How much the flames cover each pixel (0 to 1), and the index of the fire that covers it most."""
+                   time_s: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """How much the flames cover each pixel (0 to 1), the index of the fire that covers it most, and that fire's depth."""
     height, width = depth_m.shape
     eye = np.asarray(eye, dtype=np.float64)
     forward, right, true_up = get_camera_basis(eye, np.asarray(target, dtype=np.float64), np.asarray(up, dtype=np.float64))
     ids = np.full(depth_m.shape, -1, np.int32)
-    strongest = np.zeros(depth_m.shape, np.float32)
+    strongest, flame_depth = np.zeros(depth_m.shape, np.float32), np.full(depth_m.shape, np.inf, np.float32)
     see_through = np.ones(depth_m.shape, np.float32)
     slopes = np.array([width / 2, height / 2]) / focal_px
 
@@ -135,4 +135,5 @@ def visible_flames(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, targe
             stronger = opacity > strongest[part]
             ids[part][stronger] = block.fire_index
             strongest[part][stronger] = opacity[stronger]
-    return 1.0 - see_through, ids
+            flame_depth[part][stronger] = plane_depth[stronger]
+    return 1.0 - see_through, ids, flame_depth

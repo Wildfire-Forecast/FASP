@@ -74,8 +74,23 @@ the flames' positions and Unreal's depth image instead. It draws each flame as i
 was at the moment of the picture. That moment comes from a clock in the level, which
 shows only in a strip at the left edge of the depth image and is cut off afterwards
 (`lustra/sim/clock.py`). Smoke is not taken into account: a fire behind thick smoke
-counts as visible. `visible_flames` gives how much the flames cover each pixel; smoke
-could be added the same way.
+counts as visible.
+
+## Training labels
+
+`UnrealSim.label` labels a picture for training a model, with one layer per question
+because a pixel can answer several (dry grass can be burnt, for example):
+
+| Layer | Meaning |
+|---|---|
+| `flames` | Flames cover the pixel and thick smoke doesn't hide them |
+| `smoke` | Smoke covers the pixel |
+| `burnt` | The ground or plant behind any flames and smoke is burnt |
+| `dry` | It is a dry bush, dry grass or ground covered in dry grass |
+| `fuel` | It is `grass`, `shrub`, `pine`, `litter` (the forest floor), `bare` or `none` (sky) |
+
+Ground takes its class from the 10 m land cover map, so its borders are blocky and
+don't follow the soil you see exactly. `lustra.ps1 check` draws all layers in `labels.jpg`.
 
 ## How it fits together
 
@@ -86,6 +101,8 @@ could be added the same way.
 | `lustra/sim/config.py` | Camera setup, and the plugin's `settings.json` made from it |
 | `lustra/sim/fire_mask.py` | Which pixels show fire |
 | `lustra/sim/clock.py` | Reads Unreal's time from the depth image |
+| `lustra/sim/smoke_mask.py` | How much smoke covers each pixel |
+| `lustra/sim/labels.py` | Training labels |
 | `lustra/world/terrain.py` | The ground: heights, cover, ray casting |
 | `lustra/world/plants.py` | Where the trees, shrubs, grass and rocks stand |
 | `lustra/world/models.py` | The models, built in code |

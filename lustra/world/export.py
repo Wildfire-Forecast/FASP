@@ -18,7 +18,7 @@ import numpy as np
 from ..sim.clock import CLOCK_CELLS, CLOCK_FAR_M, CLOCK_NEAR_M
 from ..sim.config import StereoCameraConfig
 from .glb import build_glb
-from .layout import FLAME_COLUMNS, FLAME_FRAMES, FLAME_VARIANTS
+from .layout import FLAME_COLUMNS, FLAME_FRAMES, FLAME_VARIANTS, SMOKE_LIFE_S
 from .models import SURFACE_TEXTURES, TEXTURE_DIR, all_models, clock, plant_height_m
 from .plants import place_plants
 from .terrain import BARE, BUILT, FAR_HALF_SIZE_M, FOREST, SHRUB, load_izmir
@@ -60,6 +60,7 @@ def export(output_dir: str) -> None:
             "flame_columns": FLAME_COLUMNS,
             "flame_frame_px": [sheet.shape[1] // FLAME_COLUMNS, sheet.shape[0] * FLAME_COLUMNS // (FLAME_VARIANTS * FLAME_FRAMES)],
             "flame_variants": FLAME_VARIANTS,
+            "smoke_life_s": SMOKE_LIFE_S,
             "clock": {
                 "cells": CLOCK_CELLS, "near_m": CLOCK_NEAR_M, "far_m": CLOCK_FAR_M, "strip_px": camera.clock_strip_px,
                 "width_px": camera.depth_width, "height_px": camera.height, "focal_px": camera.focal_px,

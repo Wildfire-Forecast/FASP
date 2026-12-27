@@ -88,7 +88,12 @@ because a pixel can answer several (dry grass can be burnt, for example):
 | `fuel` | It is `grass`, `shrub`, `pine`, `litter` (the forest floor), `bare` or `none` (sky) |
 
 Ground takes its class from the 10 m land cover map, so its borders are blocky and
-don't follow the soil you see exactly. `lustra.ps1 check` draws all layers in `labels.jpg`.
+don't follow the soil you see exactly. Burnt ground comes in 16 m blocks, in the picture
+as well as in the label. `lustra.ps1 check` draws all layers in `labels.jpg`, and burnt
+ground without flames in `burnt.jpg`.
+
+`burnt`, `dry` and `fuel` also describe what flames and smoke hide. Leave out the pixels
+where `flames` or `smoke` is set when training on them, or the model learns to guess.
 
 ## How it fits together
 

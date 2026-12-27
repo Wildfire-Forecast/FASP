@@ -50,6 +50,19 @@ addresses in `izmir_map/download.py` cover the new place, run it, then run
 
 Lustra's x axis (east) is Unreal's Y, and its y axis (north) is Unreal's X.
 
+## Changing the fires
+
+| To change | Edit | Rebuild the level? |
+|---|---|---|
+| Where fires start | `FIRE_SPAWN_SPECS` in `lustra/accuracy/ground_truth.py` | No |
+| How fast they spread and how long they burn | `_WIND_SHARE` and `_FLAMING_S` in `lustra/world/fires.py` | No |
+| Shape of the flames and smoke | `flames` and `smoke` in `lustra/world/models.py` | Yes |
+| Their colours, movement and transparency | `flame_material` and `smoke_material` in `unreal_project/Scripts/build_level.py` | Yes |
+| Their pictures | `izmir_map/make_fire_textures.py`, then run it | Yes |
+
+Run `lustra.ps1 check` afterwards. It compares the fire labels with the picture and
+measures the speed with fires that have burned for up to an hour.
+
 ## Fire labels
 
 The plugin's segmentation images leave out foliage, so they would call a fire

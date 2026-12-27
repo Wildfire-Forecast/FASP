@@ -1,4 +1,4 @@
-"""The level's models, built in code: ground, Turkish red pine, shrubs, grass, flames and smoke.
+"""The level's models, ground, scanned plants and rocks, flames and smoke.
 
 Lengths are metres, x east, y north, z up. ``python -m lustra.world.export``
 writes them to .glb files, and unreal_project/Scripts/build_level.py imports those.
@@ -6,6 +6,7 @@ writes them to .glb files, and unreal_project/Scripts/build_level.py imports tho
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Dict, List, Optional, Sequence
@@ -16,10 +17,11 @@ from .layout import FLAME_BLOCK_M, SMOKE_BLOCK_M
 from .terrain import DATA_DIR, FAR_CELL_M, FAR_HALF_SIZE_M, Terrain, _read
 
 GROUND_TILES = 8  # per side
-PINE_VARIANTS = 4
-PINE_HEIGHT_M = 10.0  # of every pine model; the level scales them to the measured canopy height
-SHRUB_HEIGHT_M = 1.6
-GRASS_HEIGHT_M = 0.7
+TALL_PINES = ("PineTall0", "PineTall1", "PineTall2")
+YOUNG_PINES = ("PineYoung0", "PineYoung1", "PineYoung2")
+SHRUBS = ("Shrub0", "Shrub1", "Shrub2")
+PLANTS = (*TALL_PINES, *YOUNG_PINES, *SHRUBS, "DryBush", "GrassTuft")
+SOLIDS = ("Rock", "FallenTrunk")
 
 
 @dataclass
@@ -115,82 +117,39 @@ def _tube(points: np.ndarray, radii: np.ndarray, sides: int, material: str, bark
     return Mesh(material, positions.reshape(-1, 3), normals.reshape(-1, 3), [uv.reshape(-1, 2)], triangles)
 
 
-def _cards(roots, ups, sides, lengths, widths, crown_center, material: str, rng) -> Mesh:
-    """Leafy quads growing from roots; one of the texture's four sprays on each."""
-    n = len(roots)
-    half = sides * (np.asarray(widths) / 2)[:, None]
-    tip = ups * np.asarray(lengths)[:, None]
-    corners = np.stack([roots - half, roots + half, roots + half + tip, roots - half + tip], 1)
+@lru_cache(maxsize=None)
+def _scan(name: str) -> Dict[str, np.ndarray]:
+    """A plant, rock or log made by izmir_map/make_plant_models.py."""
+    with np.load(os.path.join(DATA_DIR, "plants", f"{name}.npz")) as data:
+        return dict(data)
+
+
+def plant_height_m(name: str) -> float:
+    return float(_scan(name)["height_m"])
+
+
+def plant(name: str, level: int) -> List[Mesh]:
+    """A scanned plant as cards with pictures of its twigs, and a trunk. Level 0 is the most detailed of three."""
+    scan = _scan(name)
+    corners, uvs = scan[f"cards{level}"], scan[f"uvs{level}"]
+    height = plant_height_m(name)
     # Normals point away from the crown's middle, so the whole crown is lit like one round body.
-    normals = _unit(_unit(corners - crown_center) + [0, 0, 0.35])
-    cell = rng.integers(0, 4, n)
-    base = np.stack([cell % 2, cell // 2], -1)[:, None] * 0.5
-    uv = base + np.array([[0, 0], [1, 0], [1, 1], [0, 1]]) * 0.498 + 0.001
-    first = np.arange(n)[:, None] * 4
+    # Grass is lit like the ground under it.
+    outwards = _unit(corners - [0, 0, 0.55 * height]) if name != "GrassTuft" else np.zeros_like(corners)
+    normals = _unit(outwards + [0, 0, 0.35])
+    first = np.arange(len(corners))[:, None] * 4
     triangles = np.concatenate([first + [0, 1, 2], first + [0, 2, 3]])
-    return Mesh(material, corners.reshape(-1, 3), normals.reshape(-1, 3), [uv.reshape(-1, 2)], triangles)
+    leaves = Mesh(name, corners.reshape(-1, 3), normals.reshape(-1, 3), [uvs.reshape(-1, 2)], triangles)
+    if level == 2 or "trunk" not in scan:
+        return [leaves]
+    line = scan["trunk"].astype(float)[::(1, 3)[level]].copy()
+    line[0, 2] = -0.6  # the ground slopes, so start below it
+    return [_tube(line[:, :3], line[:, 3], (8, 5)[level], "PineBark"), leaves]
 
 
-def pine(variant: int, level: int) -> List[Mesh]:
-    """Turkish red pine: bare reddish trunk, open rounded crown. Level 0 is the most detailed of three."""
-    rng = np.random.default_rng(50 + variant)
-    crown_base = (0.30, 0.38, 0.45, 0.34)[variant]
-    crown_radius = (2.4, 2.8, 2.5, 2.1)[variant]
-    top = PINE_HEIGHT_M * 0.95
-    heights = np.linspace(0, top, 9)
-    lean = np.cumsum(rng.normal(0, 0.09, (9, 2)), axis=0)
-    lean -= lean[0]
-    trunk = np.column_stack([lean, heights])
-    trunk[0, 2] = -0.6  # the ground slopes, so start below it
-    radii = np.interp(heights, [0, 0.4, top], [0.20, 0.15, 0.025])
-    # Every level draws the same random tree, only with fewer pieces of it.
-    branches = []
-    count = 46
-    for i in range(count):
-        t = crown_base + (0.97 - crown_base) * ((i + rng.uniform(0, 0.8)) / count) ** 0.9
-        relative = (t - crown_base) / (1 - crown_base)
-        spread = crown_radius * (np.sin(np.pi * np.clip(0.20 + 0.72 * relative, 0, 1)) ** 0.75) * rng.uniform(0.72, 1.15)
-        turn = i * 2.4 + rng.uniform(-0.4, 0.4)
-        rise = np.interp(relative, [0, 1], [0.12, 1.0]) + rng.uniform(-0.1, 0.15)
-        start = np.array([np.interp(t * top / 0.95, heights, trunk[:, k]) for k in (0, 1)] + [t * PINE_HEIGHT_M * 0.95])
-        out = np.array([np.cos(turn), np.sin(turn), 0.0])
-        s = np.linspace(0, 1, 4)[:, None]
-        branches.append(start + out * spread * s + np.array([0, 0, 1.0]) * spread * rise * (0.35 * s + 0.65 * s ** 2) * 0.75)
-    per_branch = (18, 7, 2)[level]
-    size = (0.65, 1.05, 1.9)[level]
-    roots, ups, sides, lengths = [], [], [], []
-    for points in branches:
-        for j in range(per_branch):
-            s = rng.uniform(0.25, 0.95) if j else (0.80 if level < 2 else 0.45)
-            at = np.array([np.interp(s * 3, range(4), points[:, k]) for k in range(3)])
-            along = _unit(points[-1] - points[0])
-            up = _unit(along + rng.normal(0, 0.45, 3) + [0, 0, 0.35])
-            side = _unit(np.cross(up, rng.normal(0, 1, 3)))
-            length = size * rng.uniform(0.8, 1.2)
-            roots.append(at - up * length * 0.35)
-            ups.append(up)
-            sides.append(side)
-            lengths.append(length)
-    lengths = np.array(lengths)
-    center = np.array([*lean[-3:].mean(axis=0), PINE_HEIGHT_M * (crown_base + 0.9) / 2 - 0.8])
-    leaves = _cards(np.array(roots), np.array(ups), np.array(sides), lengths, lengths * 0.95, center, "PineNeedles", rng)
-    keep = (slice(None), slice(None, None, 2), [0, 4, 8])[level]
-    wood = [_tube(trunk[keep], radii[keep], (8, 5, 3)[level], "PineBark")]
-    if level == 0:
-        wood += [_tube(b, np.array([0.045, 0.035, 0.022, 0.008]), 4, "PineBark") for b in branches]
-    return [merge(wood), leaves]
-
-
-def _bush(material: str, height: float, width: float, cards: int, seed: int) -> List[Mesh]:
-    rng = np.random.default_rng(seed)
-    turn = np.arange(cards) * np.pi / cards + rng.uniform(0, 0.4, cards)
-    sides = np.column_stack([np.cos(turn), np.sin(turn), np.zeros(cards)])
-    out = np.column_stack([-np.sin(turn), np.cos(turn), np.zeros(cards)]) * rng.uniform(-0.45, 0.45, (cards, 1))
-    ups = _unit(out + [0, 0, 1.0])
-    roots = out * width * 0.4 + [0, 0, -0.1 * height]
-    lengths = height * 1.1 * rng.uniform(0.75, 1.05, cards)
-    return [_cards(roots, ups, sides, lengths, width * rng.uniform(0.8, 1.1, cards), np.array([0, 0, -0.3 * height]),
-                   material, rng)]
+def solid(name: str) -> List[Mesh]:
+    scan = _scan(name)
+    return [Mesh(name, scan["positions"], scan["normals"], [scan["uvs"]], scan["triangles"])]
 
 
 # --- Fire and smoke ---------------------------------------------------------
@@ -263,11 +222,11 @@ def smoke() -> List[Mesh]:
 def all_models(terrain: Terrain) -> Dict[str, List[Mesh]]:
     models: Dict[str, List[Mesh]] = {name: [tile] for name, tile in ground_tiles(terrain).items()}
     models["SM_LustraFarGround"] = [far_ground(terrain)]
-    for variant in range(PINE_VARIANTS):
+    for name in PLANTS:
         for level in range(3):
-            models[f"SM_LustraPine{variant}_LOD{level}"] = pine(variant, level)
-    models["SM_LustraShrub"] = _bush("Maquis", SHRUB_HEIGHT_M, 2.0, 7, 60)
-    models["SM_LustraGrass"] = _bush("GrassTuft", GRASS_HEIGHT_M, 1.0, 3, 61)
+            models[f"SM_Lustra{name}_LOD{level}"] = plant(name, level)
+    for name in SOLIDS:
+        models[f"SM_Lustra{name}"] = solid(name)
     models["SM_LustraFlameTall"] = flames(True)
     models["SM_LustraFlameLow"] = flames(False)
     models["SM_LustraSmoke"] = smoke()
@@ -276,8 +235,8 @@ def all_models(terrain: Terrain) -> Dict[str, List[Mesh]]:
 
 # Material name -> texture files in izmir_map, for the materials that are a plain surface.
 SURFACE_TEXTURES: Dict[str, Optional[str]] = {
-    "PineNeedles": "pine_needles.png", "PineBark": "pine_bark.jpg", "Maquis": "maquis.png",
-    "GrassTuft": "grass_tuft.png", "Flame": "flame.png", "Smoke": "smoke.png",
+    **{name: f"plants/{name}.png" for name in PLANTS}, **{name: f"plants/{name}.jpg" for name in SOLIDS},
+    "PineBark": "pine_bark.jpg", "Flame": "flame.png", "Smoke": "smoke.png",
     "Ground": None, "FarGround": None,
 }
 TEXTURE_DIR = DATA_DIR

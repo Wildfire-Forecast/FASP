@@ -1,4 +1,4 @@
-"""Where every tree, shrub and tuft of grass stands, from the measured canopy heights."""
+"""Where every tree, shrub, tuft of grass and rock stands, from the measured canopy heights."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Dict
 import numpy as np
 
 from .layout import CLEARING_RADIUS_M, WORLD_SEED
-from .models import PINE_HEIGHT_M, PINE_VARIANTS
+from .models import SHRUBS, TALL_PINES, YOUNG_PINES, plant_height_m
 from .terrain import BARE, BUILT, FOREST, GRASS, SHRUB, Terrain
 
 _TREE_SPACING_M = 5.0
@@ -40,29 +40,37 @@ def place_plants(terrain: Terrain, seed: int = WORLD_SEED) -> Dict[str, Instance
     rng = np.random.default_rng(seed)
     placed = {}
 
+    def place(kind, x, y, scales):
+        placed[f"SM_Lustra{kind}"] = _instances(terrain, x, y, scales, rng)
+
     x, y = _scattered(terrain, _TREE_SPACING_M, rng)
     canopy = terrain.canopy_at(x, y)
     # Taller pines stand further apart: about 400 a hectare at 6 m, 260 at 16 m.
     keep = ((terrain.cover_at(x, y) == FOREST) & (rng.random(len(x)) < np.clip(1.22 - 0.036 * canopy, 0.5, 1.0))
             & (np.hypot(x, y) > CLEARING_RADIUS_M))
     x, y, height = x[keep], y[keep], np.clip(canopy[keep] * rng.uniform(0.9, 1.25, keep.sum()), 3.0, 24.0)
-    variant = rng.integers(0, PINE_VARIANTS, len(x))
-    tall = height / PINE_HEIGHT_M
-    wide = tall ** 0.75 * rng.uniform(0.85, 1.15, len(x))
-    scales = np.column_stack([wide, wide, tall])
-    for v in range(PINE_VARIANTS):
-        mine = variant == v
-        placed[f"SM_LustraPine{v}"] = _instances(terrain, x[mine], y[mine], scales[mine], rng)
+    # Each group of models covers the heights it looks right at.
+    is_tall = height > rng.uniform(9.0, 12.0, len(x))
+    choice = rng.integers(0, 3, len(x))
+    for kinds, group in ((TALL_PINES, is_tall), (YOUNG_PINES, ~is_tall)):
+        for i, kind in enumerate(kinds):
+            mine = group & (choice == i)
+            tall = height[mine] / plant_height_m(kind)
+            wide = tall ** 0.75 * rng.uniform(0.9, 1.15, mine.sum())
+            place(kind, x[mine], y[mine], np.column_stack([wide, wide, tall]))
 
-    x, y = _scattered(terrain, 3.2, rng)
-    share = np.choose(terrain.cover_at(x, y), list({BARE: 0.0, GRASS: 0.05, SHRUB: 0.55, FOREST: 0.14, BUILT: 0.0}.values()))
-    keep = (rng.random(len(x)) < share) & (np.hypot(x, y) > CLEARING_RADIUS_M)
-    size = rng.uniform(0.6, 1.5, keep.sum())[:, None] * [1.0, 1.0, 0.9]
-    placed["SM_LustraShrub"] = _instances(terrain, x[keep], y[keep], size, rng)
+    def scatter(kinds, spacing_m, share_of_cover, smallest, largest):
+        x, y = _scattered(terrain, spacing_m, rng)
+        share = np.choose(terrain.cover_at(x, y), [share_of_cover.get(c, 0.0) for c in range(5)])
+        keep = (rng.random(len(x)) < share) & (np.hypot(x, y) > CLEARING_RADIUS_M)
+        x, y, choice = x[keep], y[keep], rng.integers(0, len(kinds), keep.sum())
+        for i, kind in enumerate(kinds):
+            mine = choice == i
+            place(kind, x[mine], y[mine], np.outer(rng.uniform(smallest, largest, mine.sum()), np.ones(3)))
 
-    x, y = _scattered(terrain, 2.4, rng)
-    share = np.choose(terrain.cover_at(x, y), list({BARE: 0.03, GRASS: 0.60, SHRUB: 0.25, FOREST: 0.03, BUILT: 0.0}.values()))
-    keep = (rng.random(len(x)) < share) & (np.hypot(x, y) > CLEARING_RADIUS_M)
-    size = rng.uniform(0.7, 1.6, keep.sum())[:, None] * [1.3, 1.3, 1.0]
-    placed["SM_LustraGrass"] = _instances(terrain, x[keep], y[keep], size, rng)
+    scatter(SHRUBS, 3.6, {GRASS: 0.05, SHRUB: 0.55, FOREST: 0.20}, 0.5, 1.1)
+    scatter(("DryBush",), 3.4, {BARE: 0.04, GRASS: 0.10, SHRUB: 0.30, FOREST: 0.16}, 0.8, 1.7)
+    scatter(("GrassTuft",), 2.4, {BARE: 0.04, GRASS: 0.70, SHRUB: 0.30, FOREST: 0.12}, 1.1, 2.4)
+    scatter(("Rock",), 14.0, {BARE: 0.12, GRASS: 0.10, SHRUB: 0.20, FOREST: 0.06}, 0.15, 0.6)
+    scatter(("FallenTrunk",), 30.0, {FOREST: 0.12}, 0.7, 1.4)
     return placed

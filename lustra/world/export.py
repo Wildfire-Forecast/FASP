@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from .glb import build_glb
-from .models import SURFACE_TEXTURES, TEXTURE_DIR, all_models
+from .models import SURFACE_TEXTURES, TEXTURE_DIR, all_models, plant_height_m
 from .plants import place_plants
 from .terrain import BARE, BUILT, FAR_HALF_SIZE_M, FOREST, SHRUB, load_izmir
 
@@ -49,6 +49,7 @@ def export(output_dir: str) -> None:
             "models": {name: [m.material for m in meshes] for name, meshes in models.items()},
             "instances": counts,
             "surface_textures": SURFACE_TEXTURES,
+            "pine_height_m": plant_height_m("PineTall0"),
             "texture_dir": TEXTURE_DIR,
             "half_size_m": terrain.half_size_m,
             "far_half_size_m": FAR_HALF_SIZE_M,

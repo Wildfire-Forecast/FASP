@@ -8,7 +8,8 @@ A 4 x 4 km pine forest south of Buca, Izmir. The simulator's (0, 0, 0) is the gr
 | `canopy_dm.png` | Tree height, decimetres | [Meta and World Resources Institute canopy height maps](https://registry.opendata.aws/dataforgood-fb-forests/), CC BY 4.0 |
 | `cover.png` | Ground cover classes | [ESA WorldCover 2021 v200](https://esa-worldcover.org), CC BY 4.0. Contains modified Copernicus Sentinel data (2021) |
 | `photo.png`, `far_photo.jpg` | Satellite colour, 16 August 2018 | Contains modified Copernicus Sentinel data (2018) |
-| Everything else | Plant, ground, flame and smoke textures | Drawn by the `make_*.py` scripts here; same licence as the repository |
+| `plants/`, `pine_bark.jpg`, `ground_*.jpg` | Scanned pines, shrubs, grass, boulder, fallen trunk and ground | [Poly Haven](https://polyhaven.com), CC0 (free for any use): `pine_tree_01`, `pine_sapling_medium`, `searsia_lucida`, `searsia_burchellii`, `wild_rooibos_bush`, `grass_medium_02`, `namaqualand_boulder_03`, `dead_tree_trunk_02`, `forrest_ground_03`, `grass_ground`, `dry_ground_rocks`. Made lighter and recoloured by `make_plant_models.py` |
+| `flame.png`, `smoke.png` | Flames and smoke | Drawn by `make_fire_textures.py`; same licence as the repository |
 
 `python izmir_map/download.py` makes the first five again, for example after moving the
 origin in `lustra/world/terrain.py`.
@@ -18,6 +19,8 @@ origin in `lustra/world/terrain.py`.
 - **Real:** the hills, where forest, scrub, open ground and tracks are, and how tall the trees are.
 - **Approximate:** the elevation data has one point per 30 m and includes part of the tree
   canopy. We subtract 60 % of the smoothed tree height, which is an estimate, not a fitted value.
+- **Look-alikes:** the plants are real scanned ones, but not the species that grow there. The pines stand in for
+  Turkish red pine and the African shrubs for maquis; we recoloured them to match.
 - **Made up:** each tree's exact position, and everything smaller than about 4 m.
 - **Left out:** buildings, roads as objects, and power lines.
 - **Old on purpose:** the forest is as it was in 2018-2019. By August 2024 satellite images show a

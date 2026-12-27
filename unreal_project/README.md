@@ -46,7 +46,8 @@ inside the map after an hour, so 15, 30 and 60 minute forecasts can be scored.
 
 Change `ORIGIN_LAT` and `ORIGIN_LON` in `lustra/world/terrain.py`, check that the
 addresses in `izmir_map/download.py` cover the new place, run it, then run
-`lustra.ps1 build`. The plants are those of the Aegean coast.
+`lustra.ps1 build`. The plants look like those of the Aegean coast; to use others, change
+`PLANTS` in `izmir_map/make_plant_models.py` and run it.
 
 Lustra's x axis (east) is Unreal's Y, and its y axis (north) is Unreal's X.
 
@@ -79,7 +80,7 @@ account: a fire behind thick smoke counts as visible.
 | `lustra/sim/config.py` | Camera setup, and the plugin's `settings.json` made from it |
 | `lustra/sim/fire_mask.py` | Which pixels show fire |
 | `lustra/world/terrain.py` | The ground: heights, cover, ray casting |
-| `lustra/world/plants.py` | Where the trees, shrubs and grass stand |
+| `lustra/world/plants.py` | Where the trees, shrubs, grass and rocks stand |
 | `lustra/world/models.py` | The models, built in code |
 | `lustra/world/fires.py` | How the fires spread over the terrain, and their true outlines |
 | `lustra/accuracy/ground_truth.py` | Where the fires start |

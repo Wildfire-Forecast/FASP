@@ -20,7 +20,7 @@ from lustra.vision.stereo import StereoProcessor
 from lustra.sim.fire_mask import fire_ids
 from lustra.world.fires import BurningScene, Fires, FlameBlock, Wind, slope_factor
 from lustra.world.glb import build_glb
-from lustra.world.models import all_models, pine
+from lustra.world.models import all_models, plant
 from lustra.world.plants import place_plants
 from lustra.world.terrain import BUILT, FOREST, GRASS, Terrain, flat, load_izmir
 from lustra.accuracy.ground_truth import FIRE_SPAWN_SPECS
@@ -249,6 +249,7 @@ def test_plants_stand_on_the_ground_where_they_belong():
         assert not (cover == BUILT).any()
         if "Pine" in name:
             assert (cover == FOREST).all()
+            assert group.scales[:, 2].min() > 0.2 and group.scales[:, 2].max() < 2.2
 
 
 def test_models_face_outwards_and_survive_the_trip_to_glb():
@@ -259,7 +260,7 @@ def test_models_face_outwards_and_survive_the_trip_to_glb():
     assert (np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])[:, 2] > 0).all()
     assert np.allclose(tile.positions[:, 2], ground.height(tile.positions[:, 0], tile.positions[:, 1]))
 
-    tree = pine(0, 0)
+    tree = plant("PineTall0", 0)
     data = build_glb("Tree", tree)
     length = struct.unpack_from("<I", data, 12)[0]
     gltf = json.loads(data[20:20 + length])

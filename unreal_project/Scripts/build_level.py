@@ -26,11 +26,15 @@ RESULT_FILE = os.path.join(SAVED_DIR, "lustra_build_result.txt")
 SMOKE_LIFE_S = 26.0
 FLAME_BRIGHTNESS = 4.0
 # Beyond these distances plants aren't drawn.
-PLANT_RANGE_CM = {"SM_LustraShrub": 30000, "SM_LustraGrass": 9000}
+PLANT_RANGE_CM = {
+    "SM_LustraShrub0": 35000, "SM_LustraShrub1": 35000, "SM_LustraShrub2": 35000, "SM_LustraDryBush": 14000,
+    "SM_LustraGrassTuft": 9000, "SM_LustraRock": 40000, "SM_LustraFallenTrunk": 25000,
+}
 PINE_RANGE_CM = 250000
-# Share of the picture's height a pine fills when Unreal changes to a simpler version: about
-# 70 m and 220 m away for a 10 m pine. Left to itself, Unreal changes much closer.
+# Share of the picture's height a plant fills when Unreal changes to a simpler version: about
+# 70 m and 220 m away for a 10 m pine, 40 m and 100 m for a 2 m shrub. Left to itself, Unreal changes much closer.
 PINE_SCREEN_SIZES = [1.0, 0.14, 0.045]
+SHRUB_SCREEN_SIZES = [1.0, 0.05, 0.02]
 
 assets = unreal.EditorAssetLibrary
 tools = unreal.AssetToolsHelpers.get_asset_tools()
@@ -288,6 +292,10 @@ def import_textures(level):
         if name in ("ground_weights", "far_photo"):
             texture.set_editor_property("address_x", unreal.TextureAddress.TA_CLAMP)
             texture.set_editor_property("address_y", unreal.TextureAddress.TA_CLAMP)
+        if path.endswith(".png") and "plants" in path:
+            # Without this, twigs and needles vanish from the smaller copies used at a distance.
+            texture.set_editor_property("do_scale_mips_for_alpha_coverage", True)
+            texture.set_editor_property("alpha_coverage_thresholds", unreal.Vector4(0, 0, 0, 0.4))
         assets.save_loaded_asset(texture)
         textures[name] = texture
     return textures
@@ -295,12 +303,13 @@ def import_textures(level):
 
 def make_materials(level, textures):
     def picture(name):
-        return textures[os.path.splitext(level["surface_textures"][name])[0]]
+        return textures[os.path.splitext(os.path.basename(level["surface_textures"][name]))[0]]
 
+    # Pictures with see-through parts are PNGs.
+    scans = {name: plant_material if file.endswith(".png") else solid_material
+             for name, file in level["surface_textures"].items() if file and file.startswith("plants/")}
     return {
-        "PineNeedles": plant_material("PineNeedles", picture("PineNeedles")),
-        "Maquis": plant_material("Maquis", picture("Maquis")),
-        "GrassTuft": plant_material("GrassTuft", picture("GrassTuft")),
+        **{name: make(name, picture(name)) for name, make in scans.items()},
         "PineBark": solid_material("PineBark", picture("PineBark")),
         "Flame": flame_material(picture("Flame")),
         "Smoke": smoke_material(picture("Smoke")),
@@ -357,10 +366,11 @@ def import_meshes(level, made_materials):
     return meshes
 
 
-def check_scale(meshes):
+def check_scale(level, meshes):
     """Catch a wrong unit or up axis on import before it skews every measurement."""
-    box = meshes["SM_LustraPine0_LOD0"].get_bounding_box()
-    if not (850 < box.max.z < 1150 and -150 < box.min.z < 0):
+    height = level["pine_height_m"] * 100
+    box = meshes["SM_LustraPineTall0_LOD0"].get_bounding_box()
+    if not (0.85 * height < box.max.z < 1.15 * height and -150 < box.min.z < 0):
         raise RuntimeError(f"The pine imported with the wrong size: from {box.min.z:.0f} to {box.max.z:.0f} cm")
     # The tile in row 0, column 7 is the south-east corner: Unreal x (north) is low and y (east) is high.
     box = meshes["SM_LustraGround_0_7"].get_bounding_box()
@@ -368,23 +378,23 @@ def check_scale(meshes):
         raise RuntimeError(f"The ground imported the wrong way round: {box}")
 
 
-def join_pine_levels(meshes):
-    """Make SM_LustraPine<n> out of its three levels of detail."""
-    pines = {}
+def join_levels_of_detail(meshes):
+    """Make each plant out of its three levels of detail."""
+    plants = {}
     for name in sorted(n[:-5] for n in meshes if n.endswith("_LOD0")):
         path = f"{CONTENT_DIR}/{name}"
         if assets.does_asset_exist(path):
             assets.delete_asset(path)
-        pine = assets.duplicate_asset(f"{path}_LOD0", path)
+        plant = assets.duplicate_asset(f"{path}_LOD0", path)
         for lod in (1, 2):
-            if meshes_editor.set_lod_from_static_mesh(pine, lod, meshes[f"{name}_LOD{lod}"], 0, True) < 0:
+            if meshes_editor.set_lod_from_static_mesh(plant, lod, meshes[f"{name}_LOD{lod}"], 0, True) < 0:
                 raise RuntimeError(f"Could not add level of detail {lod} to {name}")
-        unreal.log(f"Lustra: {name} would change detail at {list(meshes_editor.get_lod_screen_sizes(pine))}")
-        if not meshes_editor.set_lod_screen_sizes(pine, PINE_SCREEN_SIZES):
+        unreal.log(f"Lustra: {name} would change detail at {list(meshes_editor.get_lod_screen_sizes(plant))}")
+        if not meshes_editor.set_lod_screen_sizes(plant, PINE_SCREEN_SIZES if "Pine" in name else SHRUB_SCREEN_SIZES):
             raise RuntimeError(f"Could not set when {name} changes to a simpler version")
-        assets.save_loaded_asset(pine)
-        pines[name] = pine
-    return pines
+        assets.save_loaded_asset(plant)
+        plants[name] = plant
+    return plants
 
 
 # --- Level ------------------------------------------------------------------
@@ -396,7 +406,7 @@ def scatter_plants(level, meshes):
         kind.set_editor_property("mesh", meshes[name])
         reach = PLANT_RANGE_CM.get(name, PINE_RANGE_CM)
         kind.set_editor_property("cull_distance", struct(unreal.Int32Interval, min=int(reach * 0.8), max=reach))
-        kind.set_editor_property("cast_shadow", name != "SM_LustraGrass")
+        kind.set_editor_property("cast_shadow", name not in ("SM_LustraGrassTuft", "SM_LustraDryBush"))
         assets.save_loaded_asset(kind)
 
         values = array.array("f")
@@ -473,8 +483,8 @@ def main():
         textures = import_textures(level)
         made_materials, scorch = make_materials(level, textures), scorch_blueprint()
         meshes = import_meshes(level, made_materials)
-        check_scale(meshes)
-        meshes.update(join_pine_levels(meshes))
+        check_scale(level, meshes)
+        meshes.update(join_levels_of_detail(meshes))
         build_level(level, meshes, scorch)
         result = "OK"
     except Exception:

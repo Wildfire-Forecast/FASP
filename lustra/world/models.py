@@ -200,6 +200,11 @@ def flame_cards(model_height_m: float) -> List[FlameCard]:
     return cards
 
 
+def flame_frames_per_s(model_height_m: float) -> float:
+    """Large flames move more slowly."""
+    return float(np.clip(24 * np.sqrt(4.0 / model_height_m), 9, 30))
+
+
 def _pictures(centers, widths, heights, bottoms, extra: np.ndarray, material: str) -> Mesh:
     """Quads facing east. The second UV set holds each corner's (sideways, up) offset, the third ``extra``."""
     n = len(centers)
@@ -221,8 +226,7 @@ def _pictures(centers, widths, heights, bottoms, extra: np.ndarray, material: st
 
 def flames(model_height_m: float) -> List[Mesh]:
     cards = flame_cards(model_height_m)
-    # Large flames move more slowly.
-    frames_per_s = float(np.clip(24 * np.sqrt(4.0 / model_height_m), 9, 30))
+    frames_per_s = flame_frames_per_s(model_height_m)
     mesh = _pictures([(c.x, c.y, 0) for c in cards], [c.width for c in cards], [c.height for c in cards],
                      [c.bottom for c in cards], np.array([(c.phase, c.variant + frames_per_s / 100) for c in cards]), "Flame")
     mirrored = np.repeat([c.mirrored for c in cards], 4)
@@ -238,6 +242,21 @@ def smoke() -> List[Mesh]:
     centers = np.column_stack([rng.uniform(-reach, reach, n), rng.uniform(-reach, reach, n), np.zeros(n)])
     phases = (np.arange(n) + rng.uniform(0, 0.6, n)) / n
     return [_pictures(centers, np.ones(n), np.ones(n), np.full(n, -0.5), np.column_stack([phases, rng.random(n)]), "Smoke")]
+
+
+# --- Clock ------------------------------------------------------------------
+
+def clock(cells: int) -> List[Mesh]:
+    """One small square per cell, which the material moves in front of the camera (see lustra.sim.clock)."""
+    corners = np.array([[0, 0], [1, 0], [1, 1], [0, 1.0]])
+    cell = np.repeat(np.arange(cells), 4)
+    corner = np.tile(corners, (cells, 1))
+    first = np.arange(cells)[:, None] * 4
+    return [Mesh(
+        "Clock", np.column_stack([np.zeros(len(cell)), corner * 0.01]), np.tile([1.0, 0, 0], (len(cell), 1)),
+        [corner, corner, np.column_stack([cell, np.zeros(len(cell))])],
+        np.concatenate([first + [0, 1, 2], first + [0, 2, 3]]),
+    )]
 
 
 # --- All of it --------------------------------------------------------------
@@ -260,6 +279,7 @@ def all_models(terrain: Terrain) -> Dict[str, List[Mesh]]:
 SURFACE_TEXTURES: Dict[str, Optional[str]] = {
     **{name: f"plants/{name}.png" for name in PLANTS}, **{name: f"plants/{name}.jpg" for name in SOLIDS},
     "PineBark": "pine_bark.jpg", "Flame": "flame.png", "Smoke": "smoke.png",
+    "Clock": None,
     "Ground": None, "FarGround": None,
 }
 TEXTURE_DIR = DATA_DIR

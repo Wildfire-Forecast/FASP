@@ -14,13 +14,15 @@ import pytest
 
 from lustra.sim import SimulatorError, StereoCameraConfig, UnrealSim
 from lustra.sim.check import world_points
+from lustra.sim.clock import read_clock
 from lustra.sim.config import airsim_settings
 from lustra.vision.camera import get_parallel_stereo_views
 from lustra.vision.stereo import StereoProcessor
 from lustra.sim.fire_mask import fire_ids
 from lustra.world.fires import BurningScene, Fires, FlameBlock, Wind, slope_factor
 from lustra.world.glb import build_glb
-from lustra.world.models import all_models, plant
+from lustra.world.layout import FLAME_FRAMES
+from lustra.world.models import all_models, flame_frames_per_s, plant
 from lustra.world.plants import place_plants
 from lustra.world.terrain import BUILT, FOREST, GRASS, Terrain, flat, load_izmir
 from lustra.accuracy.ground_truth import FIRE_SPAWN_SPECS
@@ -97,6 +99,22 @@ def test_a_fire_appears_where_it_was_placed(sim, eye):
     left_eye, _, left_target, _ = get_parallel_stereo_views(eye, target, UP, CAMERA.baseline_m)
     points = world_points(frame.left_depth_m, CAMERA, left_eye, left_target)[240:]
     assert np.abs(points[..., 2] - ground.height(points[..., 0], points[..., 1])).max() < 0.05
+
+
+def test_the_labels_show_the_flames_of_that_moment(sim):
+    sim.show(scene(FlameBlock(0, (0.0, 40.0, 6.0), 0.0, 10.0)))
+    frame = sim.capture((0.0, 0.0, 20.0), (0.0, 40.0, 10.0))
+    assert frame.time_s == pytest.approx(1234.5678, abs=1e-3)
+    assert read_clock(np.full((320, 8), 30.0)) is None
+
+    block, eye, target = FlameBlock(0, (0.0, 50.0, 0.0), 0.0, 10.0), np.array([0.0, 0.0, 5.0]), np.array([0.0, 50.0, 5.0])
+
+    def label(time_s):
+        return fire_ids([block], np.full((320, 320), 400.0, np.float32), eye, target, UP, 277.0, time_s) == 0
+
+    now, loop_s = label(100.0), FLAME_FRAMES / flame_frames_per_s(10.0)
+    changed = [(label(100.0 + s) ^ now).sum() / now.sum() for s in (0.01, 1.0, loop_s)]
+    assert changed[0] < 0.1 < changed[1] and changed[2] < 0.02
 
 
 def test_images_are_bgr_and_sky_has_no_depth(sim):

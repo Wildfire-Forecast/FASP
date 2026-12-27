@@ -10,6 +10,7 @@ the two from drifting apart:
 from __future__ import annotations
 
 import json
+import math
 import sys
 from dataclasses import dataclass
 
@@ -29,6 +30,16 @@ class StereoCameraConfig:
     # Depth beyond this counts as "no surface": Unreal reports a huge finite
     # value for the sky.
     max_depth_m: float = 400.0
+    # The depth image is this much wider on both sides, for the clock in it (see lustra.sim.clock).
+    clock_strip_px: int = 8
+
+    @property
+    def focal_px(self) -> float:
+        return self.width / 2.0 / math.tan(math.radians(self.fov_deg) / 2.0)
+
+    @property
+    def depth_width(self) -> int:
+        return self.width + 2 * self.clock_strip_px
 
 
 def airsim_settings(camera: StereoCameraConfig) -> dict:
@@ -41,6 +52,9 @@ def airsim_settings(camera: StereoCameraConfig) -> dict:
             "Height": camera.height,
             "FOV_Degrees": camera.fov_deg,
         }
+        if image_type == DEPTH_PLANAR:
+            settings["Width"] = camera.depth_width
+            settings["FOV_Degrees"] = math.degrees(2 * math.atan(camera.depth_width / 2 / camera.focal_px))
         if image_type == SCENE:
             # The camera teleports between frames, which would smear.
             settings["MotionBlurAmount"] = 0

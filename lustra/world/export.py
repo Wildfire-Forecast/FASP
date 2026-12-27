@@ -15,9 +15,11 @@ import sys
 import cv2
 import numpy as np
 
+from ..sim.clock import CLOCK_CELLS, CLOCK_FAR_M, CLOCK_NEAR_M
+from ..sim.config import StereoCameraConfig
 from .glb import build_glb
 from .layout import FLAME_COLUMNS, FLAME_FRAMES, FLAME_VARIANTS
-from .models import SURFACE_TEXTURES, TEXTURE_DIR, all_models, plant_height_m
+from .models import SURFACE_TEXTURES, TEXTURE_DIR, all_models, clock, plant_height_m
 from .plants import place_plants
 from .terrain import BARE, BUILT, FAR_HALF_SIZE_M, FOREST, SHRUB, load_izmir
 
@@ -35,7 +37,8 @@ def ground_weights(terrain) -> np.ndarray:
 def export(output_dir: str) -> None:
     terrain = load_izmir()
     os.makedirs(output_dir, exist_ok=True)
-    models = all_models(terrain)
+    models = {**all_models(terrain), "SM_LustraClock": clock(CLOCK_CELLS)}
+    camera = StereoCameraConfig()
     for name, meshes in models.items():
         with open(os.path.join(output_dir, f"{name}.glb"), "wb") as f:
             f.write(build_glb(name, meshes))
@@ -57,6 +60,10 @@ def export(output_dir: str) -> None:
             "flame_columns": FLAME_COLUMNS,
             "flame_frame_px": [sheet.shape[1] // FLAME_COLUMNS, sheet.shape[0] * FLAME_COLUMNS // (FLAME_VARIANTS * FLAME_FRAMES)],
             "flame_variants": FLAME_VARIANTS,
+            "clock": {
+                "cells": CLOCK_CELLS, "near_m": CLOCK_NEAR_M, "far_m": CLOCK_FAR_M, "strip_px": camera.clock_strip_px,
+                "width_px": camera.depth_width, "height_px": camera.height, "focal_px": camera.focal_px,
+            },
             "half_size_m": terrain.half_size_m,
             "far_half_size_m": FAR_HALF_SIZE_M,
         }, f, indent=1)

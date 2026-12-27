@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import cosysairsim as airsim
 import msgpackrpc.error
@@ -14,6 +13,7 @@ import numpy as np
 from ..vision.camera import get_parallel_stereo_views
 from ..world.fires import BurningScene, FlameBlock, Wind
 from ..world.models import flame_model, flame_model_height_m
+from .clock import read_clock
 from .config import LEFT_CAMERA, RIGHT_CAMERA, VEHICLE_NAME, StereoCameraConfig
 from .fire_mask import fire_ids
 from .frames import enu_to_ned, look_at_quaternion, yaw_quaternion
@@ -37,6 +37,9 @@ class StereoFrame:
     left_depth_m: np.ndarray
     # Index of the fire per pixel, -1 where there is none (see lustra.sim.fire_mask).
     left_fire_ids: np.ndarray
+    # Unreal's time, which says what the flames looked like. None if the level has no clock (see lustra.sim.clock);
+    # the labels then use the flames' average shape.
+    time_s: Optional[float]
 
 
 class UnrealSim:
@@ -160,27 +163,31 @@ class UnrealSim:
             ],
             VEHICLE_NAME,
         )
-        for response in (left, right, depth):
-            if (response.width, response.height) != (self.camera.width, self.camera.height):
+        for response, width in ((left, self.camera.width), (right, self.camera.width), (depth, self.camera.depth_width)):
+            if (response.width, response.height) != (width, self.camera.height):
                 raise SimulatorError(
                     f"Unreal returned a {response.width}x{response.height} image, expected "
-                    f"{self.camera.width}x{self.camera.height}. Was it started with Lustra's settings.json?"
+                    f"{width}x{self.camera.height}. Was it started with Lustra's settings.json?"
                 )
         looking_down = np.allclose(eye[:2], target[:2])
         up = np.array([0.0, 1.0, 0.0] if looking_down else [0.0, 0.0, 1.0])
         left_eye, right_eye, left_target, _ = get_parallel_stereo_views(eye, target, up, self.camera.baseline_m)
         self._check_camera_positions(left_eye, right_eye, left, right)
 
-        raw_depth_m = airsim.get_pfm_array(depth)
+        strip_px = self.camera.clock_strip_px
+        wide_depth_m = airsim.get_pfm_array(depth)
+        time_s = read_clock(wide_depth_m[:, :strip_px])
+        raw_depth_m = wide_depth_m[:, strip_px:-strip_px]
         depth_m = np.where(raw_depth_m < self.camera.max_depth_m, raw_depth_m, np.inf).astype(np.float32)
-        focal = self.camera.width / 2.0 / math.tan(math.radians(self.camera.fov_deg) / 2.0)
         return StereoFrame(
             left_bgr=_rgb_image(left)[:, :, ::-1].copy(),
             right_bgr=_rgb_image(right)[:, :, ::-1].copy(),
             left_depth_m=depth_m,
             left_fire_ids=fire_ids(
-                self._flames.values(), np.minimum(raw_depth_m, self.camera.max_depth_m), left_eye, left_target, up, focal
+                self._flames.values(), np.minimum(raw_depth_m, self.camera.max_depth_m), left_eye, left_target, up,
+                self.camera.focal_px, time_s
             ),
+            time_s=time_s,
         )
 
     def _check_camera_positions(self, left_eye, right_eye, left, right) -> None:

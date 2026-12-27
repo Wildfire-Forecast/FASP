@@ -8,13 +8,16 @@ Everything Lustra needs on the Unreal PC, without clicking through the editor.
   .\lustra.ps1 run     start the level if needed, then the Lustra app
   .\lustra.ps1 forecast [-Flights 1] [-Seconds 480] [-Detector labels]
                        start the level if needed, fly the forecast test and score it
+  .\lustra.ps1 dataset [-Pictures 2000]
+                       start the level if needed, save training pictures with labels
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet("update", "setup", "build", "check", "run", "forecast")][string]$Command,
+    [Parameter(Mandatory)][ValidateSet("update", "setup", "build", "check", "run", "forecast", "dataset")][string]$Command,
     [string]$Branch = "main",
     [string]$EngineDir,
     [int]$Flights = 6,
     [int]$Seconds = 480,
+    [int]$Pictures = 2000,
     [ValidateSet("yolo", "labels")][string]$Detector = "yolo"
 )
 $ErrorActionPreference = "Stop"
@@ -159,6 +162,7 @@ try {
             Invoke-Python -m lustra.accuracy.sim_forecast_test run $out --first-runs $Flights --seconds $Seconds --detector $Detector
             Write-Host "Saved in $out"
         }
+        "dataset" { Start-Simulator; Invoke-Python -m lustra.sim.dataset --pictures $Pictures }
     }
 } finally {
     Pop-Location

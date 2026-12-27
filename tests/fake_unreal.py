@@ -43,6 +43,7 @@ class FakeUnreal:
         (self.vehicle, vehicle_settings), = settings["Vehicles"].items()
         self.cameras = vehicle_settings["Cameras"]
         self.objects = {}  # name -> (asset, foot, height)
+        self.light = {"DirectionalLight_1": None, "ExponentialHeightFog_1": None}  # name -> pose
         self.position, self.rotation = np.zeros(3), np.eye(3)
         self.speckle = np.random.default_rng(0).integers(40, 160, (512, 512), dtype=np.uint8)
 
@@ -56,10 +57,18 @@ class FakeUnreal:
         return 4
 
     def simListSceneObjects(self, pattern):
-        return [name for name in self.objects if re.fullmatch(pattern, name)]
+        return [name for name in (*self.objects, *self.light) if re.fullmatch(pattern, name)]
 
     def simDestroyObject(self, name):
         return self.objects.pop(name, None) is not None
+
+    def simSetObjectPose(self, name, pose, teleport):
+        assert name in self.light
+        self.light[name] = pose
+        return True
+
+    def simGetObjectPose(self, name, ned):
+        return self.light[name]
 
     def simSpawnObject(self, name, asset, pose, scale, physics, is_blueprint):
         if is_blueprint != (asset == "BP_LustraScorch") or not (is_blueprint or re.fullmatch(MODEL_NAME, asset)):

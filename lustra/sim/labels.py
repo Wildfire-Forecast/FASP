@@ -86,7 +86,7 @@ class Labeller:
         flames, _, flame_depth = visible_flames(scene.flames.values(), depth, *view, frame.time_s)
         smoke, before_flames = visible_smoke(
             scene.smoke.values(), depth, flame_depth, *view, frame.time_s, wind_toward_rad, lean)
-        points, found = self._points(frame, focal_px)
+        points, found = self.points(frame, focal_px)
         fuel, dry = np.zeros(depth.shape, np.uint8), np.zeros(depth.shape, bool)
         fuel[found], dry[found] = self.surface(points)
         burnt = np.zeros(depth.shape, bool)
@@ -95,7 +95,7 @@ class Labeller:
                       smoke >= MIN_SMOKE_OPACITY, burnt, dry, fuel)
 
     @staticmethod
-    def _points(frame, focal_px):
+    def points(frame, focal_px):
         depth = frame.left_depth_m
         found = np.isfinite(depth)
         forward, right, up = get_camera_basis(frame.left_eye, frame.left_target, frame.up)

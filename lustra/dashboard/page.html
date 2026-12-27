@@ -485,7 +485,7 @@ function drawMap() {
     const x1 = Math.floor(X((col + 1) * side - half)), y1 = Math.floor(Y(half - (row + 1) * side));
     if (x1 < 0 || y1 < 0 || x0 > width || y0 > height) continue;
     const tile = photoTile(row, col);
-    if (tile) g.drawImage(tile, x0, y0, x1 - x0, y1 - y0);
+    if (tile) g.drawImage(tile, x0, y0, x1 - x0 + 1, y1 - y0 + 1);  // overlap, or scaled screens show a seam
   }
 
   const trace = rings => {

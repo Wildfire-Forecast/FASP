@@ -6,6 +6,8 @@ Submodules:
 - terrain:     Open-Topo-Data SRTM client, slope/aspect via Horn (1981).
 - rothermel:   SI adapter over pyretechnics' Rothermel implementation.
 - propagation: Huygens wavelet (Finney 1998) and Richards (1990) normal march.
+- map_layers:  Fuel and terrain from local GeoTIFFs.
+- observed_speed: Head speed measured from the outlines mapped so far.
 - pipeline:    PredictionEngine that ties everything together.
 - validation:  Reference scenarios and Sorensen perimeter agreement metric.
 """
@@ -17,6 +19,7 @@ from lustra.prediction.fuel_model import (
     get_fuel_model,
     list_fuel_models,
 )
+from lustra.prediction.observed_speed import SpreadObserver
 from lustra.prediction.pipeline import PredictionEngine, build_dry_zone_fuel_classifier
 from lustra.prediction.propagation import (
     PredictedPerimeter,
@@ -51,6 +54,7 @@ __all__ = [
     "REFERENCE_SCENARIOS",
     "ReferenceResult",
     "ReferenceScenario",
+    "SpreadObserver",
     "SpreadResult",
     "TerrainProvider",
     "TerrainSample",

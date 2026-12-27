@@ -136,6 +136,21 @@ Planned improvements:
 
 ---
 
+# Fire Spread Forecast Setup
+
+The forecast needs `numpy`, `pyretechnics` and `shapely`. It can also use local maps if you add them (this needs `rasterio`):
+
+- `maps/elevation.tif`: elevation in metres, for example Copernicus GLO-30. Uphill runs are then forecast faster.
+- `maps/fuel.tif`: Scott and Burgan fuel model numbers, for example the [ZAFM maps](https://doi.org/10.5281/zenodo.18788338). On 2022-2024 Portuguese wildfires this did not make forecasts better.
+
+Without them the ground is treated as flat `GR4` grass, except where the drone maps dry zones.
+
+Once the drone has watched a fire for about three minutes and seen part of its edge advance, edges that stood still are not forecast to spread.
+
+Run the tests with `python -m pytest tests`.
+
+---
+
 # Motivation
 
 Wildfires are becoming increasingly frequent and destructive due to climate change. Detection and accurate prediction of wildfire spread can significantly improve response strategies and reduce environmental damage.

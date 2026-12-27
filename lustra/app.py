@@ -9,9 +9,10 @@ from collections import deque
 import cv2
 import numpy as np
 
+from .accuracy.forecast_log import append_forecast
 from .accuracy.ground_truth import FIRE_SPAWN_SPECS
 from .config import get_project_paths
-from .prediction import PredictionEngine
+from .prediction import PredictionEngine, SpreadObserver
 from .prediction.weather import WeatherSnapshot
 from .sim import StereoCameraConfig, UnrealSim
 from .visualization import draw_topdown_map
@@ -26,7 +27,8 @@ os.environ["KMP_WARNINGS"] = "0"
 
 class LustraApp:
     def __init__(self, verbose=False, drone_height_m=18.0, origin_lat=38.3700, origin_lon=27.2050,
-                 sim_host="127.0.0.1", seed=0, spreading=True, wind_speed_ms=4.0, wind_from_deg=270.0):
+                 sim_host="127.0.0.1", seed=0, spreading=True, wind_speed_ms=4.0, wind_from_deg=270.0,
+                 forecast_minutes=(15.0, 30.0, 60.0)):
         print("[startup] Initializing Lustra app...", flush=True)
         self.verbose = bool(verbose)
         self.drone_height_m = float(drone_height_m)
@@ -93,6 +95,7 @@ class LustraApp:
         self.detection_visibility_px_threshold = 25
         self.tracking_accuracy_csv = os.path.join(self.paths.captured_images_dir, "tracking_accuracy_log.csv")
         self.true_outlines_jsonl = os.path.join(self.paths.captured_images_dir, "true_fire_outlines.jsonl")
+        self.forecasts_jsonl = os.path.join(self.paths.captured_images_dir, "fire_forecasts.jsonl")
         self.current_left_eye = self.base_eye_pos.copy()
         self.current_left_target = self.cam_target.copy()
         self.current_left_depth_m = None
@@ -152,7 +155,8 @@ class LustraApp:
 
         # The forecast has to see the wind that drives the simulated fires.
         # Live weather at the map origin has nothing to do with them.
-        self.prediction_engine = PredictionEngine(
+        self.prediction_engine = PredictionEngine.with_maps(
+            os.path.join(self.paths.root_dir, "maps"),
             weather_override=WeatherSnapshot(
                 latitude=self.map_origin_lat,
                 longitude=self.map_origin_lon,
@@ -163,7 +167,8 @@ class LustraApp:
                 wind_direction_10m_deg=wind.from_deg,
             ) if spreading else None
         )
-        self.prediction_horizons_min = (15.0, 30.0, 60.0)
+        self.spread_observer = SpreadObserver()
+        self.prediction_horizons_min = tuple(float(m) for m in forecast_minutes)
         self._prediction_interval_s = 15.0
         self._last_prediction_at = 0.0
         self._latest_prediction_geojson = {"type": "FeatureCollection", "features": []}
@@ -283,6 +288,7 @@ class LustraApp:
         print(f"Clicked-point depth comparisons are logged to: {self.depth_compare_csv}")
         print(f"Detection accuracy (vs sim ground truth) is logged to: {self.detection_accuracy_csv}")
         print(f"True fire outlines over time are logged to: {self.true_outlines_jsonl}")
+        print(f"Forecasts are logged to: {self.forecasts_jsonl}")
         print(f"Tracking accuracy (vs sim ground truth) is logged to: {self.tracking_accuracy_csv}")
 
     def _init_depth_compare_csv(self):
@@ -647,7 +653,7 @@ class LustraApp:
 
         return np.hstack([debug_left, v_spacer, right_column])
 
-    def compute_camera_footprint(self):
+    def compute_camera_footprint(self, max_range_m=45.0):
         """Project the four image corners onto the ground plane, clipped to
         the detector's trusted horizon.
 
@@ -673,9 +679,9 @@ class LustraApp:
         eye_pos = self.current_left_eye
         target_pos = self.current_left_target
         # Matches the bbox-derived ranges seen in real fire detections
-        # (~40 m at default 18 m altitude); the 45 m absolute cap prevents
-        # high-altitude flights from re-expanding the over-decay zone.
-        max_xy = min(2.5 * max(float(self.drone_height_m), 1.0), 45.0)
+        # (~40 m at default 18 m altitude); the default 45 m absolute cap
+        # prevents high-altitude flights from re-expanding the over-decay zone.
+        max_xy = min(2.5 * max(float(self.drone_height_m), 1.0), max_range_m)
         pts: list = []
         natural = 0
         for (u, v) in corners_img:
@@ -813,12 +819,13 @@ class LustraApp:
         # and drop the previous location's predicted polygons / weather so
         # the GUI doesn't show stale data while the new tick is in flight.
         self._last_prediction_at = 0.0
+        self.spread_observer.reset()
         with self._prediction_lock:
             self._latest_prediction_geojson = {"type": "FeatureCollection", "features": []}
             self._latest_weather_block = None
         print(f"[origin] relocated to {cmd.get('name', '?')} ({lat:.4f}, {lon:.4f})", flush=True)
 
-    def update_fire_map(self, fire_polygons, dry_polygons, footprint_xy, frame_weight, timestamp_s):
+    def update_fire_map(self, fire_polygons, dry_polygons, footprint_xy, frame_weight, timestamp_s, view_xy):
         self._apply_origin_command()
         self.fire_tracker.update(fire_polygons, timestamp_s)
         self.dry_tracker.update(dry_polygons, timestamp_s)
@@ -836,6 +843,8 @@ class LustraApp:
         fire_geojson = self.fire_tracker.to_geojson(timestamp_s)
         dry_geojson = self.dry_tracker.to_geojson(timestamp_s)
 
+        view = [self.fire_tracker.world_xy_to_lonlat(xy) for xy in (view_xy or [])]
+        self.spread_observer.add(fire_geojson, view, timestamp_s)
         self._maybe_kick_prediction(fire_geojson, dry_geojson, timestamp_s)
         with self._prediction_lock:
             predicted_geojson = self._latest_prediction_geojson
@@ -869,18 +878,21 @@ class LustraApp:
         dry_snapshot = {"type": "FeatureCollection", "features": list(dry_geojson.get("features", []))}
         self._prediction_thread = threading.Thread(
             target=self._run_prediction,
-            args=(fire_snapshot, dry_snapshot),
+            args=(fire_snapshot, dry_snapshot, self.spread_observer.freeze(), timestamp_s,
+                  self.fire_tracker.lonlat_converter()),
             daemon=True,
         )
         self._prediction_thread.start()
 
-    def _run_prediction(self, fire_geojson, dry_geojson):
+    def _run_prediction(self, fire_geojson, dry_geojson, observer, timestamp_s, lonlat_to_xy):
         try:
             predicted = self.prediction_engine.predict(
                 fire_geojson,
                 horizons_min=self.prediction_horizons_min,
                 dry_geojson=dry_geojson if dry_geojson.get("features") else None,
+                observer=observer,
             )
+            append_forecast(self.forecasts_jsonl, timestamp_s, fire_geojson, predicted, lonlat_to_xy)
             fuel, weather, _terrain, spread = self.prediction_engine.diagnose(self.map_origin_lat, self.map_origin_lon)
             weather_block = {
                 "temperature_c": float(weather.temperature_c),
@@ -1161,12 +1173,16 @@ class LustraApp:
 
             footprint_xy, footprint_reliability = self.compute_camera_footprint()
             frame_weight = float(footprint_reliability) * float(valid_ratio)
+            # Fires are detected and mapped beyond the decay cap, so the spread
+            # observer needs the whole view to tell new fire from newly seen fire.
+            view_xy, _ = self.compute_camera_footprint(max_range_m=math.inf)
             self.update_fire_map(
                 fire_polygons,
                 dry_polygons,
                 footprint_xy,
                 frame_weight,
                 time.time(),
+                view_xy,
             )
 
             if self.verbose:

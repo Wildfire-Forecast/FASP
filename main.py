@@ -31,6 +31,8 @@ if __name__ == "__main__":
     parser.add_argument("--static-fires", action="store_true", help="Fires that don't spread, as in the PyBullet version.")
     parser.add_argument("--wind-speed", type=float, default=4.0, help="Wind driving the spreading fires, 10 m, m/s.")
     parser.add_argument("--wind-from", type=float, default=270.0, help="Compass direction the wind blows from.")
+    parser.add_argument("--forecast-minutes", type=float, nargs="+", default=[15.0, 30.0, 60.0],
+                        help="How far ahead to forecast, in minutes. Short values can be checked in a short run.")
     args = parser.parse_args()
 
     print("[boot] Starting app...", flush=True)
@@ -44,4 +46,5 @@ if __name__ == "__main__":
         spreading=not args.static_fires,
         wind_speed_ms=args.wind_speed,
         wind_from_deg=args.wind_from,
+        forecast_minutes=args.forecast_minutes,
     ).run()

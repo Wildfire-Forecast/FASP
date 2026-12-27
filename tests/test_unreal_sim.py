@@ -21,7 +21,7 @@ from lustra.vision.stereo import StereoProcessor
 from lustra.sim.fire_mask import fire_ids
 from lustra.sim.labels import FUELS, Labeller, scorch
 from lustra.sim.smoke_mask import visible_smoke
-from lustra.world.fires import BurningScene, Fires, FlameBlock, Wind, slope_factor
+from lustra.world.fires import BurningScene, Fires, FlameBlock, ScorchBlock, Wind, slope_factor
 from lustra.world.glb import build_glb
 from lustra.world.layout import FLAME_FRAMES
 from lustra.world.models import all_models, flame_frames_per_s, houses, plant
@@ -146,7 +146,7 @@ def test_label_layers_say_what_is_there():
         assert len(x) > 20
         assert (labeller.surface(np.column_stack([x, y, ground.height(x, y)]))[0] == FUELS.index(name)).all()
 
-    burnt = scorch([(8.0, 8.0, 0.0)], np.array([[8.0, 8, 0], [15.0, 8, 0], [30.0, 8, 0], [-3.0, 8, 0]]))
+    burnt = scorch([ScorchBlock((8.0, 8.0, 0.0))], np.array([[8.0, 8, 0], [15.0, 8, 0], [30.0, 8, 0], [-3.0, 8, 0]]))
     assert burnt[0] > 0.85 and burnt[1] > 0.3 and (burnt[2:] == 0).all()
 
 
@@ -185,7 +185,7 @@ def test_the_level_follows_the_burning_scene(sim):
     first = BurningScene({(1, 1): block, (1, 2): block}, {(0, 0): (0.0, 30.0, 0.0)}, {})
     sim.show(first)
     assert len(sim.client.simListSceneObjects("LustraFire_.*")) == 3
-    sim.show(BurningScene({(1, 2): block}, {}, {(0, 0): (0.0, 30.0, 0.0)}))
+    sim.show(BurningScene({(1, 2): block}, {}, {(0, 0): ScorchBlock((0.0, 30.0, 0.0))}))
     left = sim.client.simListSceneObjects("LustraFire_.*")
     assert sorted(name.split("_")[1] for name in left) == ["flames", "scorched"]
 
@@ -263,7 +263,7 @@ def test_fires_keep_apart_and_their_flames_go_out():
     assert {b.fire_index for b in burning.flames.values()} <= {0, 1, 2}
     # Only the front burns; the ground behind it is black.
     assert 0 < len(burning.flames) * 64 < 0.6 * sum(t.area_m2 for t in truths)
-    assert len(burning.scorched) * 256 > 0.5 * sum(t.area_m2 for t in truths)
+    assert sum(b.yaw_rad == 0 for b in burning.scorched.values()) * 256 > 0.5 * sum(t.area_m2 for t in truths)
     near = fires.scene(300, (0.0, 0.0), 50.0, 50.0)
     assert set(near.flames) < set(burning.flames)
 
@@ -286,6 +286,11 @@ def test_grass_burns_in_one_joined_line_along_the_edge_of_the_fire():
     ends = np.concatenate([middle - along, middle + along])
     gaps = np.linalg.norm(ends[:, None] - ends[None], axis=-1) + np.eye(len(ends)) * 99
     assert np.median(gaps.min(axis=1)) < 1e-6 and (gaps.min(axis=1) > 0.6).sum() == 0
+    # The ground is black right up to the line and not beyond it.
+    scene = fires.scene(120.0, (0, 0), 500, 500)
+    cells = np.column_stack([a.ravel() for a in fires._centers()] + [np.zeros(fires.arrival_s.size)])
+    black, reached = scorch(scene.scorched.values(), cells) >= 0.45, fires.arrival_s.ravel() <= 120.0
+    assert (black & reached).sum() > 0.85 * (black | reached).sum()
     # The burnt side is the model's -y, and lies towards the inside.
     burnt_side = np.column_stack([along[:, 1], -along[:, 0]])
     assert (((middle.mean(axis=0) - middle) * burnt_side).sum(axis=1) > 0).mean() > 0.9

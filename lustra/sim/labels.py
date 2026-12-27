@@ -15,15 +15,16 @@ cover, and a point above it the plant that stands there.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Iterable
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from ..vision.geometry import get_camera_basis
-from ..world.fires import BurningScene
-from ..world.layout import SCORCH_BLOCK_M
+from ..world.fires import BurningScene, ScorchBlock
+from ..world.layout import SCORCH_BLOCK_M, SCORCH_DECAL_M, SCORCH_FADE
 from ..world.models import plant_size_m
 from ..world.plants import place_plants
 from ..world.settlement import OVERHANG_M
@@ -40,8 +41,6 @@ MIN_SMOKE_OPACITY = 0.35
 # Flames behind more smoke than this can't be made out.
 MAX_SMOKE_BEFORE_FLAMES = 0.75
 MIN_SCORCH = 0.45
-# The decal that blackens the ground (scorch_blueprint in build_level.py) is larger than its block and fades out.
-_SCORCH_DECAL_M, _SCORCH_FADE = 22.0, 0.2
 _TRUNK_M = 0.3
 # Where the crown starts, as a share of the height. Only the trunk is below it, and any shrubs that grow there.
 _CROWN_BASE = {"PineTall": 0.25, "PineYoung": 0.05}
@@ -144,28 +143,20 @@ class Labeller:
         return fuel, dry
 
 
-def scorch(blocks, points: np.ndarray) -> np.ndarray:
+def scorch(blocks: Iterable[ScorchBlock], points: np.ndarray) -> np.ndarray:
     """How strongly each point is blackened (0 to 1) by the burnt blocks around it."""
-    blocks = np.array(list(blocks), dtype=float).reshape(-1, 3)
     clear = np.ones(len(points))
-    if not len(blocks) or not len(points):
-        return 1 - clear
-    # Blocks lie on a grid, so look up the nine around each point.
-    cells = {tuple(c) for c in np.floor(blocks[:, :2] / SCORCH_BLOCK_M).astype(int)}
-    low = np.array([min(c[i] for c in cells) for i in (0, 1)]) - 2
-    size = np.array([max(c[i] for c in cells) for i in (0, 1)]) - low + 3
-    burnt = np.zeros(size, bool)
-    burnt[tuple((np.array(sorted(cells)) - low).T)] = True
-    home = np.floor(points[:, :2] / SCORCH_BLOCK_M).astype(int)
-    for dx in (-1, 0, 1):
-        for dy in (-1, 0, 1):
-            cell = home + (dx, dy)
-            at = cell - low
-            inside = ((at >= 0) & (at < size)).all(axis=1)
-            there = np.zeros(len(points), bool)
-            there[inside] = burnt[tuple(at[inside].T)]
-            offset = np.abs(points[there, :2] - (cell[there] + 0.5) * SCORCH_BLOCK_M) / _SCORCH_DECAL_M
-            t = np.clip((0.5 - offset) / _SCORCH_FADE, 0, 1)
-            edge = t * t * (3 - 2 * t)
-            clear[there] *= 1 - 0.9 * edge[:, 0] * edge[:, 1]
+    order = np.argsort(points[:, 0])
+    east = points[order, 0]
+    for block in blocks:
+        half = np.array(block.size_m) / SCORCH_BLOCK_M * SCORCH_DECAL_M / 2
+        reach = float(np.hypot(*half))
+        x, y, _ = block.position
+        near = order[np.searchsorted(east, x - reach):np.searchsorted(east, x + reach)]
+        near = near[np.abs(points[near, 1] - y) < reach]
+        dx, dy = points[near, 0] - x, points[near, 1] - y
+        cos, sin = math.cos(block.yaw_rad), math.sin(block.yaw_rad)
+        t = np.clip((1 - np.abs([dx * cos + dy * sin, dy * cos - dx * sin]) / half[:, None]) / (2 * SCORCH_FADE), 0, 1)
+        edge = t * t * (3 - 2 * t)
+        clear[near] *= 1 - 0.9 * edge[0] * edge[1]
     return 1 - clear

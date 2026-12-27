@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-from .layout import FLAME_BLOCK_M, SMOKE_BLOCK_M
+from .layout import FLAME_BLOCK_M, FLAME_HEIGHTS_M, FLAME_VARIANTS, SMOKE_BLOCK_M
 from .terrain import DATA_DIR, FAR_CELL_M, FAR_HALF_SIZE_M, Terrain, _read
 
 GROUND_TILES = 8  # per side
@@ -156,29 +156,47 @@ def solid(name: str) -> List[Mesh]:
 
 @dataclass(frozen=True)
 class FlameCard:
-    """One upright flame picture, turned towards the camera by its material."""
+    """One upright flame picture, turned towards the camera by its material. Metres."""
 
     x: float
     y: float
     width: float
-    bottom: float  # this and the height are for a block whose flames are 1 m high
+    bottom: float
     height: float
-    phase: float
+    phase: float  # where in its loop it starts, 0 to 1
+    variant: int  # which of the flames in flame.png
+    mirrored: bool
+
+
+def flame_model(height_m: float) -> str:
+    """The model whose flames are closest to this high."""
+    return flame_model_name(min(FLAME_HEIGHTS_M, key=lambda h: abs(np.log(h / height_m))))
+
+
+def flame_model_name(height_m: float) -> str:
+    return f"SM_LustraFlame{height_m * 100:.0f}cm"
+
+
+def flame_model_height_m(name: str) -> float:
+    return float(name.removeprefix("SM_LustraFlame").removesuffix("cm")) / 100.0
 
 
 @lru_cache(maxsize=None)
-def flame_cards(is_tall: bool) -> List[FlameCard]:
+def flame_cards(model_height_m: float) -> List[FlameCard]:
     """The pictures in one block of flames. lustra.sim.fire_mask uses the same list."""
-    rng = np.random.default_rng(7 if is_tall else 8)
-    per_side, width = (2, 7.0) if is_tall else (3, 4.2)
-    pitch = FLAME_BLOCK_M / per_side
-    # The flames fill about three quarters of their picture, so the pictures are higher than the flames.
+    rng = np.random.default_rng(int(model_height_m * 10))
+    # Flames fill about 85 % of their picture, which is twice as high as it is wide.
+    # Low flames in grass and scrub form a wider, more ragged front.
+    typical_height = model_height_m / 0.85
+    typical_width = typical_height / 2 * float(np.interp(model_height_m, [2.0, 8.0], [2.0, 1.2]))
+    count = int(np.clip(np.ceil(1.8 * (FLAME_BLOCK_M / typical_width) ** 2), 2, 14))
     cards = []
-    for i in range(per_side):
-        for j in range(per_side):
-            x, y = (((k + 0.5) * pitch - FLAME_BLOCK_M / 2 + rng.uniform(-0.25, 0.25) * pitch) for k in (i, j))
-            cards.append(FlameCard(float(x), float(y), width * float(rng.uniform(0.85, 1.15)),
-                                   -0.08, float(rng.uniform(0.95, 1.4)), float(rng.random())))
+    for k in range(count):
+        # A sequence that fills a square evenly without lining up in rows (R2, Roberts 2018).
+        x, y = ((0.5 + (k + 1) * step + rng.uniform(-0.06, 0.06)) % 1 - 0.5 for step in (0.7549, 0.5698))
+        height = typical_height * float(rng.uniform(0.6, 1.2))
+        cards.append(FlameCard(float(x) * FLAME_BLOCK_M, float(y) * FLAME_BLOCK_M, typical_width * float(rng.uniform(0.75, 1.2)),
+                               -0.03 * height, height, float(rng.random()), k % FLAME_VARIANTS, bool(rng.random() < 0.5)))
     return cards
 
 
@@ -201,10 +219,15 @@ def _pictures(centers, widths, heights, bottoms, extra: np.ndarray, material: st
     )
 
 
-def flames(is_tall: bool) -> List[Mesh]:
-    cards = flame_cards(is_tall)
-    return [_pictures([(c.x, c.y, 0) for c in cards], [c.width for c in cards], [c.height for c in cards],
-                      [c.bottom for c in cards], np.array([(c.phase, 0) for c in cards]), "Flame")]
+def flames(model_height_m: float) -> List[Mesh]:
+    cards = flame_cards(model_height_m)
+    # Large flames move more slowly.
+    frames_per_s = float(np.clip(24 * np.sqrt(4.0 / model_height_m), 9, 30))
+    mesh = _pictures([(c.x, c.y, 0) for c in cards], [c.width for c in cards], [c.height for c in cards],
+                     [c.bottom for c in cards], np.array([(c.phase, c.variant + frames_per_s / 100) for c in cards]), "Flame")
+    mirrored = np.repeat([c.mirrored for c in cards], 4)
+    mesh.uvs[0][mirrored, 0] = 1 - mesh.uvs[0][mirrored, 0]
+    return [mesh]
 
 
 def smoke() -> List[Mesh]:
@@ -227,8 +250,8 @@ def all_models(terrain: Terrain) -> Dict[str, List[Mesh]]:
             models[f"SM_Lustra{name}_LOD{level}"] = plant(name, level)
     for name in SOLIDS:
         models[f"SM_Lustra{name}"] = solid(name)
-    models["SM_LustraFlameTall"] = flames(True)
-    models["SM_LustraFlameLow"] = flames(False)
+    for height in FLAME_HEIGHTS_M:
+        models[flame_model_name(height)] = flames(height)
     models["SM_LustraSmoke"] = smoke()
     return models
 

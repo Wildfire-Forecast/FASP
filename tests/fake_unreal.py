@@ -17,7 +17,7 @@ import numpy as np
 
 GROUND_DOWN_M = 2.0  # the Player Start floats 2 m above the ground
 RISE_TO_EAST = 0.15
-MODELS = {"SM_LustraFlameTall", "SM_LustraFlameLow", "SM_LustraSmoke"}
+MODEL_NAME = r"SM_LustraSmoke|SM_LustraFlame(\d+)cm"
 SKY_DEPTH_M = 65504.0
 SCENE, DEPTH_PLANAR = 0, 1
 
@@ -60,11 +60,13 @@ class FakeUnreal:
         return self.objects.pop(name, None) is not None
 
     def simSpawnObject(self, name, asset, pose, scale, physics, is_blueprint):
-        if is_blueprint != (asset == "BP_LustraScorch") or not (is_blueprint or asset in MODELS):
+        if is_blueprint != (asset == "BP_LustraScorch") or not (is_blueprint or re.fullmatch(MODEL_NAME, asset)):
             return ""
         while name in self.objects:
             name += "_1"
-        self.objects[name] = (asset, xyz(pose["position"]), scale["z_val"])
+        flame = re.fullmatch(r"SM_LustraFlame(\d+)cm", asset)
+        height = scale["z_val"] * (int(flame[1]) / 100 if flame else 1)
+        self.objects[name] = (asset, xyz(pose["position"]), height)
         return name
 
     def simSetVehiclePose(self, pose, ignore_collision, vehicle):

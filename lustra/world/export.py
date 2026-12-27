@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from .glb import build_glb
+from .layout import FLAME_COLUMNS, FLAME_FRAMES, FLAME_VARIANTS
 from .models import SURFACE_TEXTURES, TEXTURE_DIR, all_models, plant_height_m
 from .plants import place_plants
 from .terrain import BARE, BUILT, FAR_HALF_SIZE_M, FOREST, SHRUB, load_izmir
@@ -44,6 +45,7 @@ def export(output_dir: str) -> None:
         rows = np.column_stack([plants.positions, np.degrees(plants.yaws_rad), plants.scales]).astype("<f4")
         rows.tofile(os.path.join(output_dir, f"{name}.instances"))
         counts[name] = len(rows)
+    sheet = cv2.imread(os.path.join(TEXTURE_DIR, SURFACE_TEXTURES["Flame"]), cv2.IMREAD_UNCHANGED)
     with open(os.path.join(output_dir, "level.json"), "w", encoding="utf-8") as f:
         json.dump({
             "models": {name: [m.material for m in meshes] for name, meshes in models.items()},
@@ -51,6 +53,10 @@ def export(output_dir: str) -> None:
             "surface_textures": SURFACE_TEXTURES,
             "pine_height_m": plant_height_m("PineTall0"),
             "texture_dir": TEXTURE_DIR,
+            "flame_frames": FLAME_FRAMES,
+            "flame_columns": FLAME_COLUMNS,
+            "flame_frame_px": [sheet.shape[1] // FLAME_COLUMNS, sheet.shape[0] * FLAME_COLUMNS // (FLAME_VARIANTS * FLAME_FRAMES)],
+            "flame_variants": FLAME_VARIANTS,
             "half_size_m": terrain.half_size_m,
             "far_half_size_m": FAR_HALF_SIZE_M,
         }, f, indent=1)

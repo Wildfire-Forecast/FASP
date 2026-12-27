@@ -24,7 +24,7 @@ RESULT_FILE = os.path.join(SAVED_DIR, "lustra_build_result.txt")
 
 # Fire and smoke, in centimetres and seconds
 SMOKE_LIFE_S = 26.0
-FLAME_BRIGHTNESS = 4.0
+FLAME_BRIGHTNESS = 3.0
 # Beyond these distances plants aren't drawn.
 PLANT_RANGE_CM = {
     "SM_LustraShrub0": 35000, "SM_LustraShrub1": 35000, "SM_LustraShrub2": 35000, "SM_LustraDryBush": 14000,
@@ -207,15 +207,28 @@ return Texture2DSample(Photo, PhotoSampler, map).rgb;""", UV=m.uv(0), Photo=m.te
     return m.finish()
 
 
-def flame_material(texture):
-    """Upright pictures that turn towards the camera and play an 8 x 8 frame loop."""
+def flame_material(texture, frames, columns, variants, frame_px):
+    """Upright pictures that turn towards the camera and play one of the loops in flame.png."""
     m = MaterialBuilder("Flame").set(
         blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT, shading_model=unreal.MaterialShadingModel.MSM_UNLIT, two_sided=True)
     picture, uv, extra, time = m.texture(texture), m.uv(0), m.uv(2), m.node(unreal.MaterialExpressionTime)
-    cell = "float Cell = floor(frac(Time * 24 / 64 + Extra.x) * 64);" + CELL.format(n=8)
-    m.code("MP_EMISSIVE_COLOR", 3, cell + f"return Texture2DSample(Tex, TexSampler, uv).rgb * {FLAME_BRIGHTNESS};",
+    # Extra holds the start of the loop, and the variant plus a hundredth of the frames per second.
+    rows = variants * frames // columns
+    now = f"""
+float at = frac(Time * frac(Extra.y) * 100 / {frames} + Extra.x) * {frames};
+float first = floor(at), next = fmod(first + 1, {frames});
+float2 cells = float2(first, next) + floor(Extra.y) * {frames};
+float2 uvA = (float2(fmod(cells.x, {columns}), floor(cells.x / {columns})) + UV) / float2({columns}, {rows});
+float2 uvB = (float2(fmod(cells.y, {columns}), floor(cells.y / {columns})) + UV) / float2({columns}, {rows});
+float4 a = Texture2DSampleLevel(Tex, TexSampler, uvA, Level), b = Texture2DSampleLevel(Tex, TexSampler, uvB, Level);
+"""
+    # Neighbouring frames are far apart in the texture, so work out how much detail is needed from the picture itself.
+    now = f"float2 size = float2({frame_px[0]}, {frame_px[1]});\n" \
+          "float2 dx = ddx(UV) * size, dy = ddy(UV) * size;\n" \
+          "float Level = clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))), 0, 4);" + now
+    m.code("MP_EMISSIVE_COLOR", 3, now + f"return lerp(a.rgb, b.rgb, frac(at)) * {FLAME_BRIGHTNESS};",
            Tex=picture, UV=uv, Extra=extra, Time=time)
-    m.code("MP_OPACITY", 1, cell + "return Texture2DSample(Tex, TexSampler, uv).a;", Tex=picture, UV=uv, Extra=extra, Time=time)
+    m.code("MP_OPACITY", 1, now + "return lerp(a.a, b.a, frac(at));", Tex=picture, UV=uv, Extra=extra, Time=time)
     m.code("MP_WORLD_POSITION_OFFSET", 3, """
 float3 right = normalize(cross(float3(0, 0, 1), ToCamera));
 return (right - Along) * Offset.x * 100;""", ToCamera=m.to_camera(), Along=m.axis(1, 0, 0), Offset=m.uv(1))
@@ -312,7 +325,7 @@ def make_materials(level, textures):
     return {
         **{name: make(name, picture(name)) for name, make in scans.items()},
         "PineBark": solid_material("PineBark", picture("PineBark")),
-        "Flame": flame_material(picture("Flame")),
+        "Flame": flame_material(picture("Flame"), level["flame_frames"], level["flame_columns"], level["flame_variants"], level["flame_frame_px"]),
         "Smoke": smoke_material(picture("Smoke")),
         "Ground": ground_material(textures, level["half_size_m"]),
         "FarGround": far_ground_material(textures["far_photo"], level["far_half_size_m"]),
@@ -357,9 +370,9 @@ def import_meshes(level, made_materials):
             raise RuntimeError(f"{name} has {len(mesh.static_materials)} materials, expected {len(slots)}")
         for index, slot in enumerate(slots):
             mesh.set_material(index, made_materials[slot])
-        if name in ("SM_LustraSmoke", "SM_LustraFlameTall", "SM_LustraFlameLow"):
+        if name.startswith(("SM_LustraSmoke", "SM_LustraFlame")):
             # Their materials move them, which Unreal doesn't know when it decides what is in view.
-            reach = 9000 if name == "SM_LustraSmoke" else 500
+            reach = 9000 if name == "SM_LustraSmoke" else 2500
             mesh.set_editor_property("positive_bounds_extension", unreal.Vector(reach, reach, reach))
             mesh.set_editor_property("negative_bounds_extension", unreal.Vector(reach, reach, 100))
         assets.save_loaded_asset(mesh)
@@ -453,7 +466,8 @@ def build_level(level, meshes, scorch):
 
     spawn(unreal.PlayerStart, 200)
     # The plugin can only spawn models that the level has already loaded.
-    for asset in (meshes["SM_LustraFlameTall"], meshes["SM_LustraFlameLow"], meshes["SM_LustraSmoke"], scorch):
+    fire_models = [mesh for name, mesh in meshes.items() if name.startswith(("SM_LustraFlame", "SM_LustraSmoke"))]
+    for asset in (*fire_models, scorch):
         actor = actors.spawn_actor_from_object(asset, unreal.Vector(0, 0, -100000))
         actor.set_actor_label(f"Loaded_{asset.get_name()}")
         actor.set_actor_hidden_in_game(True)

@@ -56,8 +56,8 @@ MAX_ASIDE_M = 180.0
 VISIBILITIES_M = (1000.0, 20000.0)
 MIN_SUN_DEG = 15.0
 MAX_TRIES = 30
-# Of the flames in the label, at least this share must have the colours of flames in the picture. Smoke makes some of them paler.
-MIN_FLAMES_SEEN = 0.25
+# Of the flames in the label, at least this share must have the colours of flames in the picture. Behind smoke, two thirds can be too pale.
+MIN_FLAMES_SEEN = 0.1
 MIN_FLAME_PIXELS = 2000
 
 

@@ -1,29 +1,33 @@
 """Score the app's spread forecasts against fires whose true outline is known.
 
-    python -m lustra.accuracy.sim_forecast_test run OUT_DIR
+    python -m lustra.accuracy.sim_forecast_test run OUT_DIR [--first-runs 1]
     python -m lustra.accuracy.sim_forecast_test score OUT_DIR
 
 ``run`` flies the whole app in the simulator: it detects, maps and forecasts one
 spreading fire per run from camera images alone. Only the camera position uses
 the true fire, standing in for a pilot who keeps the head of the fire in view.
 The simulated spread shares no code or formulas with the forecast.
+With ``--detector labels`` the simulator's own fire labels replace YOLO, which
+separates errors of the forecast from errors of the detector.
 
 ``score`` compares each forecast with the true outline at the moment it was made
 for, next to two baselines that start from the same mapped outline: a fire that
-stops growing, and the forecast without the observed-speed correction.
+stops growing, and the forecast without the observed-speed correction. The true
+fire is worked out again from its seed, so a flight of a few minutes is enough to
+score forecasts an hour ahead. Score with the same map and fire code as flown.
 """
 
 from __future__ import annotations
 
 import argparse
-import bisect
 import csv
 import json
 import math
 import os
 import statistics
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -35,49 +39,91 @@ from ..config import get_project_paths
 from ..prediction import PredictionEngine
 from ..prediction.weather import WeatherSnapshot
 from ..vision.fire_tracker import FireTracker
-from ..world.fires import SpreadingFires, Wind
-from ..world.layout import GRID_RANGE, TILE_SIZE_M
+from ..world.fires import MAX_SPREAD_S, Fires, Wind
+from ..world.terrain import ORIGIN_LAT, ORIGIN_LON, ForecastTerrain, load_izmir
 from .ground_truth import FireSpawnSpec
 
 WIND_FROM_DEG = 270.0
-HORIZONS_MIN = (0.5, 1.0, 2.0)
-# (wind speed in m/s, seed, starting y). The fires start upwind, with 150 m to run.
-RUNS = [(wind, seed, y) for wind in (2.0, 4.0) for seed, y in ((0, -30.0), (1, 0.0), (2, 30.0))]
-START_X = -60.0
-# The simulated fires stop here.
-WORLD = box(*[-(GRID_RANGE + 0.5) * TILE_SIZE_M] * 2, *[(GRID_RANGE - 0.5) * TILE_SIZE_M] * 2)
-ORIGIN = (38.37, 27.205)
+HORIZONS_MIN = (1.0, 2.0, 15.0, 30.0, 60.0)
+# (wind speed in m/s, seed, starting y). The fires start upwind, with 3 km of map ahead of them.
+RUNS = [(wind, seed, y) for seed, y in ((0, -600.0), (1, 0.0), (2, 600.0)) for wind in (4.0, 2.0)]
+START_X = -1300.0
+DRONE_SPEED_MS = 10.0
+PHOTO_EVERY_S = 30.0
+
+
+def spread_fire(info):
+    spec = FireSpawnSpec("fire", tuple(info["start_xy"]), radius_m=6.0)
+    return Fires.spreading([spec], load_izmir(), Wind(info["wind_ms"], WIND_FROM_DEG), info["seed"])
+
+
+class LabelDetector:
+    """Stands in for YOLO: one box around each patch of the simulator's fire labels."""
+
+    def __init__(self):
+        self.app = None
+
+    def detect(self, image, width, height, conf_thres):
+        labels = (self.app.current_left_fire_ids >= 0).astype(np.uint8)
+        # Join flames of one front that trees separate.
+        count, _, boxes, _ = cv2.connectedComponentsWithStats(cv2.dilate(labels, np.ones((25, 25), np.uint8)))
+        found = []
+        for i in range(1, count):
+            x, y, w, h, _ = boxes[i]
+            rows, cols = np.nonzero(labels[y:y + h, x:x + w])
+            if rows.size < 25:
+                continue
+            x1, x2, y1, y2 = (int(v) for v in (x + cols.min(), x + cols.max(), y + rows.min(), y + rows.max()))
+            found.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "cx": (x1 + x2) // 2, "cy": (y1 + y2) // 2,
+                          "conf": 1.0, "class_name": "fire"})
+        return found
 
 
 class PilotedApp(LustraApp):
     """The app, with a pilot who follows the head of the fire and lands after ``duration_s``."""
 
-    def __init__(self, out_dir, spec, seed, wind_ms, duration_s, height_m, offset_m, detector, **kwargs):
-        super().__init__(seed=seed, wind_speed_ms=wind_ms, wind_from_deg=WIND_FROM_DEG,
-                         forecast_minutes=HORIZONS_MIN, origin_lat=ORIGIN[0], origin_lon=ORIGIN[1], **kwargs)
-        self.fires = SpreadingFires([spec], Wind(wind_ms, WIND_FROM_DEG), seed)
-        self.duration_s, self.height_m, self.offset_m = duration_s, height_m, offset_m
+    def __init__(self, out_dir, info, duration_s, detector, **kwargs):
+        spec = FireSpawnSpec("fire", tuple(info["start_xy"]), radius_m=6.0)
+        super().__init__(seed=info["seed"], wind_speed_ms=info["wind_ms"], wind_from_deg=WIND_FROM_DEG,
+                         forecast_minutes=HORIZONS_MIN, fire_specs=[spec], **kwargs)
+        self.duration_s, self.height_m, self.offset_m = duration_s, info["height_m"], info["offset_m"]
         self.detector, self._detector_started, self._detector_ready = detector, True, True
+        if isinstance(detector, LabelDetector):
+            detector.app = self
         self.out_dir = out_dir
         for name in ("true_outlines_jsonl", "forecasts_jsonl", "detection_accuracy_csv", "tracking_accuracy_csv"):
             setattr(self, name, os.path.join(out_dir, os.path.basename(getattr(self, name))))
         self._init_detection_accuracy_csv()
         self._init_tracking_accuracy_csv()
-        self._last_photo_s = 0.0
+        self._last_photo_s = self._last_plan_s = 0.0
+        self._last_move_s = None
+        self._goal_xy = self._target_xy = np.array(spec.center_xy)
+        self._place_camera()
+
+    def _place_camera(self):
+        x, y = self._target_xy
+        self.cam_target = np.array([x, y, self.terrain.height(x, y)], np.float32)
+        y -= self.offset_m
+        self.base_eye_pos = np.array([x, y, self.terrain.height(x, y) + self.height_m], np.float32)
+        self.drone_height_m = self.height_m
 
     def handle_movement(self, key):
-        elapsed_s = time.time() - self._fires_lit_at
-        points = [p for ring in self.fires.truth(elapsed_s)[0].outlines for p in ring]
-        xs, ys = zip(*points)
-        head = max(xs)  # the wind blows toward +x
-        target = np.array([head - min((head - min(xs)) / 2.0, 25.0), (min(ys) + max(ys)) / 2.0, 0.0], np.float32)
-        self.cam_target = target
-        self.base_eye_pos = target + np.array([0.0, -self.offset_m, self.height_m], np.float32)
-        self.drone_height_m = self.height_m
+        now = time.time()
+        if now - self._last_plan_s >= 1.0:
+            self._last_plan_s = now
+            points = np.array([p for ring in self.fires.truth(now - self._fires_lit_at)[0].outlines for p in ring])
+            head = points[:, 0].max()  # the wind blows toward +x
+            front = points[points[:, 0] > head - 20.0]
+            self._goal_xy = np.array([head - min((head - points[:, 0].min()) / 2.0, 25.0), front[:, 1].mean()])
+        step = self._goal_xy - self._target_xy
+        reach = DRONE_SPEED_MS * (now - (self._last_move_s or now))
+        self._last_move_s = now
+        self._target_xy = self._target_xy + step * min(1.0, reach / max(float(np.hypot(*step)), 1e-6))
+        self._place_camera()
 
     def handle_save(self, key, debug_left, *_):
         now = time.time()
-        if now - self._last_photo_s >= 20.0:
+        if now - self._last_photo_s >= PHOTO_EVERY_S:
             self._last_photo_s = now
             cv2.imwrite(os.path.join(self.out_dir, f"view_{now - self._fires_lit_at:03.0f}s.jpg"), debug_left)
 
@@ -97,20 +143,23 @@ class PilotedApp(LustraApp):
             self._prediction_thread.join()
 
 
-def run(out_dir, runs, seconds, height_m, offset_m, detector=None, **kwargs):
-    if detector is None:
-        from ..vision.detection import YoloDetector
-        detector = YoloDetector(get_project_paths().model_path, default_confidence=0.40)
-        # The first detection is slow.
-        detector.detect(np.zeros((640, 576, 3), np.uint8), 576, 640, conf_thres=0.4)
+def run(out_dir, runs, seconds, height_m, offset_m, detector, **kwargs):
     for wind_ms, seed, y in runs:
         folder = os.path.join(out_dir, f"wind{wind_ms:g}_seed{seed}")
         os.makedirs(folder)
-        spec = FireSpawnSpec("fire", (START_X, y), radius_m=4.0, flame_count=0, max_scale=5.0)
+        info = {"wind_ms": wind_ms, "seed": seed, "start_xy": (START_X, y), "height_m": height_m,
+                "offset_m": offset_m, "detector": type(detector).__name__}
         with open(os.path.join(folder, "run.json"), "w", encoding="utf-8") as f:
-            json.dump({"wind_ms": wind_ms, "seed": seed, "start_xy": spec.center_xy,
-                       "height_m": height_m, "offset_m": offset_m}, f)
-        PilotedApp(folder, spec, seed, wind_ms, seconds, height_m, offset_m, detector, **kwargs).fly()
+            json.dump(info, f)
+        PilotedApp(folder, info, seconds, detector, **kwargs).fly()
+
+
+def load_yolo():
+    from ..vision.detection import YoloDetector
+    detector = YoloDetector(get_project_paths().model_path, default_confidence=0.40)
+    # The first detection is slow.
+    detector.detect(np.zeros((640, 576, 3), np.uint8), 576, 640, conf_thres=0.4)
+    return detector
 
 
 def read_jsonl(path):
@@ -121,8 +170,9 @@ def read_jsonl(path):
 
 
 def area(rings):
-    """Union of the rings, inside the world."""
-    return unary_union([Polygon(r).buffer(0) for r in rings if len(r) >= 3]).intersection(WORLD)
+    """Union of the rings, inside the map."""
+    half = load_izmir().half_size_m
+    return unary_union([Polygon(r).buffer(0) for r in rings if len(r) >= 3]).intersection(box(-half, -half, half, half))
 
 
 def overlap(a, b):
@@ -148,20 +198,26 @@ def score_run(folder):
     with open(os.path.join(folder, "run.json"), encoding="utf-8") as f:
         info = json.load(f)
     truths = read_jsonl(os.path.join(folder, "true_fire_outlines.jsonl"))
-    times = [t["timestamp_unix"] for t in truths]
+    lit_at = truths[0]["fires_lit_at_unix"]
+    fires, half = spread_fire(info), load_izmir().half_size_m
+    if abs(fires.truth(truths[-1]["timestamp_unix"] - lit_at)[0].area_m2 - truths[-1]["area_m2"]) > 1.0:
+        raise SystemExit(f"{folder} was flown with another map or fire model, so its true fire can't be worked out again.")
 
+    @lru_cache(maxsize=None)
     def truth_at(moment):
-        i = bisect.bisect_left(times, moment)
-        if i == len(times):
+        """The true fire, or None once it is too old or has reached the edge of the map."""
+        if moment - lit_at > MAX_SPREAD_S:
             return None
-        if i > 0 and moment - times[i - 1] < times[i] - moment:
-            i -= 1
-        return area(truths[i]["outlines_xy"])
+        fire = area(fires.truth(moment - lit_at)[0].outlines)
+        return fire if max(abs(v) for v in fire.bounds) < half - fires.cell_m else None
 
-    tracker = FireTracker(origin_lat=ORIGIN[0], origin_lon=ORIGIN[1])
-    engine = PredictionEngine(weather_override=WeatherSnapshot(
-        latitude=ORIGIN[0], longitude=ORIGIN[1], timestamp_iso="", temperature_c=30.0, relative_humidity_pct=25.0,
-        wind_speed_10m_ms=info["wind_ms"], wind_direction_10m_deg=WIND_FROM_DEG))
+    tracker = FireTracker(origin_lat=ORIGIN_LAT, origin_lon=ORIGIN_LON)
+    to_xy = tracker.lonlat_converter()
+    engine = PredictionEngine(
+        weather_override=WeatherSnapshot(
+            latitude=ORIGIN_LAT, longitude=ORIGIN_LON, timestamp_iso="", temperature_c=30.0, relative_humidity_pct=25.0,
+            wind_speed_10m_ms=info["wind_ms"], wind_direction_10m_deg=WIND_FROM_DEG),
+        use_terrain=True, terrain_provider=ForecastTerrain(load_izmir(), lambda lon, lat: to_xy((lon, lat))))
     rows = []
     for record in read_jsonl(os.path.join(folder, "fire_forecasts.jsonl")):
         made = record["timestamp_unix"]
@@ -177,7 +233,7 @@ def score_run(folder):
             new = later.difference(start)
             rows.append({
                 "run": os.path.basename(folder), "wind_ms": info["wind_ms"], "horizon_min": horizon,
-                "made_after_s": made - truths[0]["fires_lit_at_unix"],
+                "made_after_s": made - lit_at,
                 "speed_factor": max(f["speed_factor"] for f in forecasts),
                 "corrected": any(f["speed_factor"] != 1.0 for f in forecasts),
                 "map_overlap": overlap(mapped, start),
@@ -192,7 +248,8 @@ def score_run(folder):
                 "head_error_m": forecast.bounds[2] - later.bounds[2],
                 "map_head_error_m": mapped.bounds[2] - start.bounds[2] if not mapped.is_empty else math.nan,
                 "true_head_advance_m": later.bounds[2] - start.bounds[2],
-                "reaches_edge": later.bounds[2] >= WORLD.bounds[2] - 1.0,
+                "true_width_m": start.bounds[3] - start.bounds[1],
+                "mapped_width_m": mapped.bounds[3] - mapped.bounds[1] if not mapped.is_empty else math.nan,
             })
     return rows
 
@@ -218,6 +275,17 @@ def score(out_dir):
     columns = [("map", "map_overlap"), ("forecast", "forecast_overlap"), ("no corr", "no_correction_overlap"),
                ("no growth", "no_growth_overlap"), ("new", "forecast_new_ground"), ("new nocor", "no_correction_new_ground"),
                ("head err", "head_error_m"), ("advance", "true_head_advance_m"), ("factor", "speed_factor")]
+    for folder in folders:
+        with open(os.path.join(folder, "detection_accuracy_log.csv"), encoding="utf-8", newline="") as f:
+            frames = list(csv.DictReader(f))
+        counts = Counter(frame["outcome"] for frame in frames)
+        seconds = float(frames[-1]["timestamp_unix"]) - float(frames[0]["timestamp_unix"])
+        made = {r["made_after_s"]: r for r in rows if r["run"] == os.path.basename(folder)}.values()
+        wide = [r for r in made if r["true_width_m"] >= 40.0]
+        print(f"{os.path.basename(folder)}: {len(frames) / seconds:.1f} frames/s, fire seen in {counts['TP']} and missed in "
+              f"{counts['FN']} frames, {counts['FP']} false alarms; speed correction on in "
+              f"{sum(r['corrected'] for r in made)} of {len(made)} forecasts, "
+              f"{sum(r['corrected'] for r in wide)} of {len(wide)} once the fire was 40 m wide")
     print("Median over runs of each run's median. Overlaps are intersection over union; lengths in metres.")
     print(f"{'group':<16}{'min':>5}{'n':>5}{'corr':>5}" + "".join(f"{title:>10}" for title, _ in columns))
     groups = [("all", rows)]
@@ -235,13 +303,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("run", "score"))
     parser.add_argument("out_dir")
-    parser.add_argument("--seconds", type=float, default=240.0, help="Length of each run.")
-    parser.add_argument("--height-m", type=float, default=60.0)
-    parser.add_argument("--offset-m", type=float, default=20.0, help="How far beside the fire the drone hovers.")
+    parser.add_argument("--seconds", type=float, default=480.0, help="Length of each run.")
+    parser.add_argument("--height-m", type=float, default=90.0, help="Above the ground.")
+    parser.add_argument("--offset-m", type=float, default=35.0, help="How far beside the fire the drone hovers.")
+    parser.add_argument("--detector", choices=("yolo", "labels"), default="yolo")
     parser.add_argument("--first-runs", type=int, default=len(RUNS), help="Only do the first N runs.")
     args = parser.parse_args()
     if args.command == "run":
-        run(args.out_dir, RUNS[:args.first_runs], args.seconds, args.height_m, args.offset_m)
+        run(args.out_dir, RUNS[:args.first_runs], args.seconds, args.height_m, args.offset_m,
+            load_yolo() if args.detector == "yolo" else LabelDetector())
     score(args.out_dir)
 
 

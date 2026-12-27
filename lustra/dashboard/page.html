@@ -103,7 +103,26 @@
   #toast { position: absolute; z-index: 5; top: var(--gap); left: 50%; transform: translateX(-50%); padding: 8px 14px; }
 
   @media (max-width: 1100px) { #app { grid-template-columns: minmax(0, 1fr) 310px; } header { gap: 16px; } .extra { display: none; } }
-  @media (max-height: 760px) { #small { flex-basis: 300px; } }
+  @media (max-height: 760px) { #small { flex-basis: 45%; } }
+  /* A small window, such as a remote desktop: smaller panels leave room for the map and the numbers. */
+  @media (max-height: 600px) {
+    #app { grid-template-rows: 44px minmax(0, 1fr); }
+    #small { min-height: 150px; }
+    section { padding: 8px 14px; }
+    h2 { margin-bottom: 2px; }
+    .big { font-size: 22px; }
+    td { padding: 2px 0; }
+    #actions { padding: 6px 14px; }
+    #actions button { padding: 4px; }
+    #layers { padding: 7px 10px; gap: 2px; font-size: 13px; }
+    #keys { padding: 6px; gap: 8px; }
+    #keys div { grid-template-columns: repeat(3, 32px); }
+    #keys div.pair { grid-template-columns: 32px; }
+    #keys button { height: 28px; font-size: 0; }
+    #zoom { gap: 6px; }
+    #zoom div button { height: 28px; }
+    #follow, #whole { padding: 5px 10px; }
+  }
 </style>
 </head>
 <body>
@@ -137,14 +156,14 @@
         <div class="float"><button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">&minus;</button></div>
       </div>
       <div id="place" hidden></div>
-      <div id="credit">Contains modified Copernicus Sentinel data (2018). Trees drawn from the simulated forest.</div>
+      <div id="credit" title="Trees are drawn from the simulated forest">Contains modified Copernicus Sentinel data (2018)</div>
     </div>
     <div id="keys" class="float" aria-label="Fly the drone">
       <div>
-        <span></span><button data-key="w"><kbd>W</kbd>forward</button><span></span>
-        <button data-key="a"><kbd>A</kbd>left</button><button data-key="x"><kbd>X</kbd>back</button><button data-key="d"><kbd>D</kbd>right</button>
+        <span></span><button data-key="w" title="Forward"><kbd>W</kbd>forward</button><span></span>
+        <button data-key="a" title="Left"><kbd>A</kbd>left</button><button data-key="x" title="Back"><kbd>X</kbd>back</button><button data-key="d" title="Right"><kbd>D</kbd>right</button>
       </div>
-      <div class="pair"><button data-key="r"><kbd>R</kbd>up</button><button data-key="f"><kbd>F</kbd>down</button></div>
+      <div class="pair"><button data-key="r" title="Up"><kbd>R</kbd>up</button><button data-key="f" title="Down"><kbd>F</kbd>down</button></div>
     </div>
     <div id="toast" class="float" role="status" hidden></div>
   </main>
@@ -412,7 +431,7 @@ function drawCamera() {
   }
   for (const d of state.detections) {
     const name = d.class_name.charAt(0).toUpperCase() + d.class_name.slice(1);
-    const range = d.range_m === null ? '' : `, ${d.range_m.toFixed(0)} m away`;
+    const range = d.range_m === null || width < 220 ? '' : `, ${d.range_m.toFixed(0)} m away`;
     label(g, `${name} ${Math.round(d.conf * 100)} %${range}`, px(d.x1), py(d.y1) - 28,
       /fire/i.test(d.class_name) ? COLOR.fire : COLOR.dry, visible);
   }

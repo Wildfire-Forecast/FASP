@@ -28,6 +28,9 @@ FLAME_BRIGHTNESS = 4.0
 # Beyond these distances plants aren't drawn.
 PLANT_RANGE_CM = {"SM_LustraShrub": 30000, "SM_LustraGrass": 9000}
 PINE_RANGE_CM = 250000
+# Share of the picture's height a pine fills when Unreal changes to a simpler version: about
+# 70 m and 220 m away for a 10 m pine. Left to itself, Unreal changes much closer.
+PINE_SCREEN_SIZES = [1.0, 0.14, 0.045]
 
 assets = unreal.EditorAssetLibrary
 tools = unreal.AssetToolsHelpers.get_asset_tools()
@@ -171,14 +174,19 @@ float2 metres = float2(UV.x, 1 - UV.y) * 1000;
 float2 map = float2(metres.x + HALF, HALF - metres.y) / (2 * HALF);
 float3 w = Texture2DSample(Weights, WeightsSampler, map).rgb;
 w /= max(w.r + w.g + w.b, 0.01);
-float2 fine = metres / 3.5, coarse = metres.yx / 41;
-float3 c = w.r * Texture2DSample(Litter, LitterSampler, fine).rgb
-         + w.g * Texture2DSample(Grass, GrassSampler, fine).rgb
-         + w.b * Texture2DSample(Soil, SoilSampler, fine).rgb;
-float patch = Texture2DSample(Soil, SoilSampler, coarse).g;
+// The same pictures at three sizes, each turned, so that no repeat shows from the air.
+float2 fine = metres / 3.5;
+float2 middle = float2(0.799 * metres.x - 0.602 * metres.y, 0.602 * metres.x + 0.799 * metres.y) / 24.5;
+float2 wide = float2(0.326 * metres.x - 0.946 * metres.y, 0.946 * metres.x + 0.326 * metres.y) / 175;
+float a = saturate((Depth - 1500) / 6000), b = saturate((Depth - 10000) / 30000);
+float3 c = w.r * LITTER + w.g * GRASS + w.b * SOIL;
+float patch = Texture2DSample(Soil, SoilSampler, metres.yx / 150).g;
 return c * lerp(0.75, 1.25, saturate((patch - 0.15) * 3));
 """.replace("HALF", f"{half_size_m:.1f}")
-    m.code("MP_BASE_COLOR", 3, near, UV=m.uv(0), Weights=m.texture(textures["ground_weights"]),
+    for name in ("Litter", "Grass", "Soil"):
+        fine, middle, wide = (f"Texture2DSample({name}, {name}Sampler, {uv}).rgb" for uv in ("fine", "middle", "wide"))
+        near = near.replace(name.upper(), f"lerp(lerp({fine}, {middle}, a), {wide}, b)")
+    m.code("MP_BASE_COLOR", 3, near, UV=m.uv(0), Depth=m.node(unreal.MaterialExpressionPixelDepth), Weights=m.texture(textures["ground_weights"]),
            Litter=m.texture(textures["ground_litter"]), Grass=m.texture(textures["ground_grass"]),
            Soil=m.texture(textures["ground_soil"]))
     m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
@@ -371,6 +379,9 @@ def join_pine_levels(meshes):
         for lod in (1, 2):
             if meshes_editor.set_lod_from_static_mesh(pine, lod, meshes[f"{name}_LOD{lod}"], 0, True) < 0:
                 raise RuntimeError(f"Could not add level of detail {lod} to {name}")
+        unreal.log(f"Lustra: {name} would change detail at {list(meshes_editor.get_lod_screen_sizes(pine))}")
+        if not meshes_editor.set_lod_screen_sizes(pine, PINE_SCREEN_SIZES):
+            raise RuntimeError(f"Could not set when {name} changes to a simpler version")
         assets.save_loaded_asset(pine)
         pines[name] = pine
     return pines

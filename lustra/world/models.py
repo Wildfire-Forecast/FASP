@@ -156,11 +156,10 @@ def pine(variant: int, level: int) -> List[Mesh]:
         out = np.array([np.cos(turn), np.sin(turn), 0.0])
         s = np.linspace(0, 1, 4)[:, None]
         branches.append(start + out * spread * s + np.array([0, 0, 1.0]) * spread * rise * (0.35 * s + 0.65 * s ** 2) * 0.75)
-    per_branch = (12, 4, 1)[level]
-    size = (0.80, 1.40, 2.8)[level]
-    kept = branches[::(1, 1, 2)[level]]
+    per_branch = (18, 7, 2)[level]
+    size = (0.65, 1.05, 1.9)[level]
     roots, ups, sides, lengths = [], [], [], []
-    for points in kept:
+    for points in branches:
         for j in range(per_branch):
             s = rng.uniform(0.25, 0.95) if j else (0.80 if level < 2 else 0.45)
             at = np.array([np.interp(s * 3, range(4), points[:, k]) for k in range(3)])

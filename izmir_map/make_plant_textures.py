@@ -68,10 +68,12 @@ def pine_spray(rng):
     for a, b in twigs:
         a, b = np.array(a), np.array(b)
         along = np.arctan2(*(b - a)[::-1])
-        for t in np.linspace(0.25, 1.0, 46):
-            for _ in range(5):
-                angle = along + rng.choice([-1, 1]) * rng.uniform(0.15, 1.15) * (1.25 - 0.7 * t)
-                strokes.append((a + (b - a) * t, angle, rng.uniform(0.10, 0.17)))
+        # Needles stand in tufts with gaps between them. Without the gaps a spray looks like one
+        # broad leaf from the air.
+        for t in np.linspace(0.45, 1.0, 4) + rng.uniform(-0.04, 0.04, 4):
+            for _ in range(48):
+                angle = along + rng.normal(0, 0.75)
+                strokes.append((a + (b - a) * min(t, 1.0), angle, rng.uniform(0.07, 0.13)))
     rng.shuffle(strokes)
     for i, (at, angle, length) in enumerate(strokes):
         light = 0.55 + 0.55 * i / len(strokes) + rng.uniform(-0.08, 0.08)
@@ -90,13 +92,13 @@ def maquis_spray(rng):
         sheet.line((0.5, 0.97), end, (92, 74, 58), 0.007)
     leaves = []
     for a, b in stems:
-        for t in np.linspace(0.25, 1.0, 34):
-            for _ in range(5):
+        for t in np.linspace(0.25, 1.0, 50):
+            for _ in range(9):
                 leaves.append(a + (b - a) * t + rng.normal(0, 0.033, 2))
     rng.shuffle(leaves)
     for i, at in enumerate(leaves):
         light = 0.45 + 0.65 * i / len(leaves) + rng.uniform(-0.1, 0.1)
-        sheet.leaf(at, rng.uniform(0, 3.14), rng.uniform(0.028, 0.046), rng.uniform(0.014, 0.024),
+        sheet.leaf(at, rng.uniform(0, 3.14), rng.uniform(0.016, 0.028), rng.uniform(0.009, 0.015),
                    np.array([88, 104, 56]) * light)
     return sheet.image()
 

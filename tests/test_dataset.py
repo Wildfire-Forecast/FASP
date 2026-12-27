@@ -34,7 +34,7 @@ def test_areas_do_not_touch():
 def test_sun_stands_where_it_can_in_izmir():
     rng = np.random.default_rng(0)
     suns = np.array([pick_sun(rng) for _ in range(300)])
-    assert 15 <= suns[:, 0].min() and 70 < suns[:, 0].max() <= 75.1
+    assert 25 <= suns[:, 0].min() and 70 < suns[:, 0].max() <= 75.1
     high = suns[suns[:, 0] > 60]
     assert ((high[:, 1] > 90) & (high[:, 1] < 270)).all()  # at noon it is in the south
 

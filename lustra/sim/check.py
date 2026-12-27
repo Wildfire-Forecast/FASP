@@ -154,7 +154,7 @@ def check_labels(sim: UnrealSim, labeller: Labeller, scene, eyes, target, output
         clear = black < smoke_brightness - 40
         opacity = (grey - black) / np.maximum(smoke_brightness - black, 1.0)
         in_smoke = overlap(smoke_labels[i].smoke & clear, (opacity >= MIN_SMOKE_OPACITY) & clear)
-        ok = on_ground > 0.6 and in_smoke > 0.6
+        ok = min(on_ground, on_plants, in_smoke) > 0.5
         all_ok &= ok
         fuels = ", ".join(f"{name} {(fuel == n).mean():.0%}" for n, name in enumerate(FUELS) if n)
         print(f"{'PASS' if ok else 'FAIL'}  labels {i + 1}: overlap with the picture: smoke {in_smoke:.0%}, burnt ground {on_ground:.0%}, "

@@ -39,7 +39,7 @@ MIN_SMOKE_OPACITY = 0.35
 MAX_SMOKE_BEFORE_FLAMES = 0.75
 MIN_SCORCH = 0.45
 # The decal that blackens the ground (scorch_blueprint in build_level.py) is larger than its block and fades out.
-_SCORCH_DECAL_M, _SCORCH_FADE = 21.0, 0.2
+_SCORCH_DECAL_M, _SCORCH_FADE = 22.0, 0.2
 _TRUNK_M = 0.3
 # Where the crown starts, as a share of the height. Only the trunk is below it, and any shrubs that grow there.
 _CROWN_BASE = {"PineTall": 0.25, "PineYoung": 0.05}

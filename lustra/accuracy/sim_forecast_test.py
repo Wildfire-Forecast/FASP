@@ -36,7 +36,7 @@ from shapely.ops import unary_union
 
 from ..app import LustraApp
 from ..config import get_project_paths
-from ..prediction import PredictionEngine
+from ..prediction import PredictionEngine, SpreadObserver
 from ..prediction.weather import WeatherSnapshot
 from ..vision.fire_tracker import FireTracker
 from ..world.fires import MAX_SPREAD_S, Fires, Wind
@@ -79,6 +79,21 @@ class LabelDetector:
         return found
 
 
+class RecordingObserver(SpreadObserver):
+    """Saves what the speed measurement gets to see, so that it can be repeated without the simulator."""
+
+    def __init__(self, path):
+        super().__init__()
+        self._path = path
+
+    def add(self, fire_geojson, footprint_lonlat, time_s):
+        before = self._snapshots[-1] if self._snapshots else None
+        super().add(fire_geojson, footprint_lonlat, time_s)
+        if self._snapshots[-1] is not before:
+            with open(self._path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp_unix": time_s, "fires": fire_geojson, "view": footprint_lonlat}) + "\n")
+
+
 class PilotedApp(LustraApp):
     """The app, with a pilot who follows the head of the fire and lands after ``duration_s``."""
 
@@ -95,6 +110,7 @@ class PilotedApp(LustraApp):
             setattr(self, name, os.path.join(out_dir, os.path.basename(getattr(self, name))))
         self._init_detection_accuracy_csv()
         self._init_tracking_accuracy_csv()
+        self.spread_observer = RecordingObserver(os.path.join(out_dir, "observations.jsonl"))
         self._last_photo_s = self._last_plan_s = 0.0
         self._last_move_s = None
         self._goal_xy = self._target_xy = np.array(spec.center_xy)
@@ -272,9 +288,9 @@ def score(out_dir):
         writer = csv.DictWriter(f, rows[0])
         writer.writeheader()
         writer.writerows(rows)
-    columns = [("map", "map_overlap"), ("forecast", "forecast_overlap"), ("no corr", "no_correction_overlap"),
-               ("no growth", "no_growth_overlap"), ("new", "forecast_new_ground"), ("new nocor", "no_correction_new_ground"),
-               ("head err", "head_error_m"), ("advance", "true_head_advance_m"), ("factor", "speed_factor")]
+    columns = [("map", "map_overlap"), ("fcast", "forecast_overlap"), ("nocorr", "no_correction_overlap"),
+               ("nogrow", "no_growth_overlap"), ("new", "forecast_new_ground"), ("newnoc", "no_correction_new_ground"),
+               ("hd err", "head_error_m"), ("advance", "true_head_advance_m"), ("factor", "speed_factor")]
     for folder in folders:
         with open(os.path.join(folder, "detection_accuracy_log.csv"), encoding="utf-8", newline="") as f:
             frames = list(csv.DictReader(f))
@@ -287,7 +303,7 @@ def score(out_dir):
               f"{sum(r['corrected'] for r in made)} of {len(made)} forecasts, "
               f"{sum(r['corrected'] for r in wide)} of {len(wide)} once the fire was 40 m wide")
     print("Median over runs of each run's median. Overlaps are intersection over union; lengths in metres.")
-    print(f"{'group':<16}{'min':>5}{'n':>5}{'corr':>5}" + "".join(f"{title:>10}" for title, _ in columns))
+    print(f"{'group':<12}{'min':>4}{'n':>4}{'corr':>5}" + "".join(f"{title:>8}" for title, _ in columns))
     groups = [("all", rows)]
     groups += [(f"wind {w:g} m/s", [r for r in rows if r["wind_ms"] == w]) for w in sorted({r["wind_ms"] for r in rows})]
     groups += [(name, [r for r in rows if r["run"] == name]) for name in sorted({r["run"] for r in rows})]
@@ -295,8 +311,8 @@ def score(out_dir):
         for horizon in HORIZONS_MIN:
             part = [r for r in group if r["horizon_min"] == horizon]
             if part:
-                values = "".join(f"{median_of_runs(part, key):>10.2f}" for _, key in columns)
-                print(f"{name:<16}{horizon:>5g}{len(part):>5}{sum(r['corrected'] for r in part):>5}{values}")
+                values = "".join(f"{median_of_runs(part, key):>8.2f}" for _, key in columns)
+                print(f"{name:<12}{horizon:>4g}{len(part):>4}{sum(r['corrected'] for r in part):>5}{values}")
 
 
 def main():

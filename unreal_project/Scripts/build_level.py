@@ -218,14 +218,15 @@ def flame_material(texture, frames, columns, variants, frame_px):
 float at = frac(Time * frac(Extra.y) * 100 / {frames} + Extra.x) * {frames};
 float first = floor(at), next = fmod(first + 1, {frames});
 float2 cells = float2(first, next) + floor(Extra.y) * {frames};
-float2 uvA = (float2(fmod(cells.x, {columns}), floor(cells.x / {columns})) + UV) / float2({columns}, {rows});
-float2 uvB = (float2(fmod(cells.y, {columns}), floor(cells.y / {columns})) + UV) / float2({columns}, {rows});
+float2 uvA = (float2(fmod(cells.x, {columns}), floor(cells.x / {columns})) + inside) / float2({columns}, {rows});
+float2 uvB = (float2(fmod(cells.y, {columns}), floor(cells.y / {columns})) + inside) / float2({columns}, {rows});
 float4 a = Texture2DSampleLevel(Tex, TexSampler, uvA, Level), b = Texture2DSampleLevel(Tex, TexSampler, uvB, Level);
 """
     # Neighbouring frames are far apart in the texture, so work out how much detail is needed from the picture itself.
     now = f"float2 size = float2({frame_px[0]}, {frame_px[1]});\n" \
           "float2 dx = ddx(UV) * size, dy = ddy(UV) * size;\n" \
-          "float Level = clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))), 0, 4);" + now
+          "float Level = clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))), 0, 3);\n" \
+          "float2 margin = 0.5 * exp2(Level) / size, inside = clamp(UV, margin, 1 - margin);" + now
     m.code("MP_EMISSIVE_COLOR", 3, now + f"return lerp(a.rgb, b.rgb, frac(at)) * {FLAME_BRIGHTNESS};",
            Tex=picture, UV=uv, Extra=extra, Time=time)
     m.code("MP_OPACITY", 1, now + "return lerp(a.a, b.a, frac(at));", Tex=picture, UV=uv, Extra=extra, Time=time)
@@ -310,6 +311,9 @@ def import_textures(level):
             # Without this, twigs and needles vanish from the smaller copies used at a distance.
             texture.set_editor_property("do_scale_mips_for_alpha_coverage", True)
             texture.set_editor_property("alpha_coverage_thresholds", unreal.Vector4(0, 0, 0, 0.4))
+        if name in ("flame", "smoke"):
+            # One flame uses a small part of its texture. Unreal can't tell, and would load a blurred copy.
+            texture.set_editor_property("never_stream", True)
         assets.save_loaded_asset(texture)
         textures[name] = texture
     return textures

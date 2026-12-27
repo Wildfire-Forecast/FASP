@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -24,6 +25,9 @@ SPAWN_PREFIX = "LustraFire"
 SMOKE_MODEL_WIND_MS = 4.0
 GROUND_PROBE_HEIGHT_M = 60.0
 CAMERA_POSITION_TOLERANCE_M = 0.05
+# The haze in build_level.py: its density of 0.004 leaves 2 % of the contrast at this distance, and halves every 50 m upwards.
+LEVEL_VISIBILITY_M = 14100.0
+HAZE_HALVING_M = 50.0
 
 
 class SimulatorError(RuntimeError):
@@ -54,12 +58,40 @@ class UnrealSim:
         self.port = port
         self.client = None
         self.ground_down_m = 0.0
-        self.wind_speed_ms = float(wind.speed_10m_ms)
-        self.wind_toward_rad = wind.toward_rad
+        self.set_wind(wind)
         # (kind, cell) -> Unreal's name, for everything lustra has put in the level
         self._spawned: Dict[Tuple[str, Tuple[int, int]], str] = {}
+        self._light_names: Dict[str, str] = {}
         # What of the last scene is standing in the level by now.
         self.shown = BurningScene({}, {}, {})
+
+    def set_wind(self, wind: Wind) -> None:
+        """The wind for smoke that is shown from now on."""
+        self.wind_speed_ms = float(wind.speed_10m_ms)
+        self.wind_toward_rad = wind.toward_rad
+
+    def set_light(self, sun_height_deg: float, sun_from_deg: float, visibility_m: float, ground_m: float) -> None:
+        """Move the sun (height above the horizon, compass direction) and set how far one can see near ground of that height."""
+        up, compass = math.radians(sun_height_deg), math.radians(sun_from_deg)
+        shine = (-math.sin(compass) * math.cos(up), -math.cos(compass) * math.cos(up), -math.sin(up))
+        self._place("DirectionalLight", (0.0, 0.0, 10.0), look_at_quaternion((0.0, 0.0, 0.0), shine))
+        # The haze thins out upwards, halving every 50 m, so raising it makes the air below hazier.
+        thicker = LEVEL_VISIBILITY_M / visibility_m
+        self._place("ExponentialHeightFog", (0.0, 0.0, ground_m + HAZE_HALVING_M * math.log2(thicker)), (0.0, 0.0, 0.0, 1.0))
+
+    def reset_light(self) -> None:
+        """The level's own light, as build_level.py sets it."""
+        self.set_light(50.0, 210.0, LEVEL_VISIBILITY_M, 0.0)
+
+    def _place(self, kind: str, position, orientation) -> None:
+        if kind not in self._light_names:
+            names = self.client.simListSceneObjects(f"{kind}.*")
+            if len(names) != 1:
+                raise SimulatorError(f"Expected one {kind} in the level, found {names}")
+            self._light_names[kind] = names[0]
+        pose = airsim.Pose(airsim.Vector3r(*enu_to_ned(position, self.ground_down_m)), airsim.Quaternionr(*orientation))
+        if not self.client.simSetObjectPose(self._light_names[kind], pose, True):
+            raise SimulatorError(f"Unreal could not move {self._light_names[kind]}. Build the level again.")
 
     @property
     def smoke_lean(self) -> float:

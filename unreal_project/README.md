@@ -95,6 +95,25 @@ ground without flames in `burnt.jpg`.
 `burnt`, `dry` and `fuel` also describe what flames and smoke hide. Leave out the pixels
 where `flames` or `smoke` is set when training on them, or the model learns to guess.
 
+## Training pictures
+
+    .\unreal_project\lustra.ps1 dataset -Pictures 2000
+
+saves that many pictures with all label layers in `captured_images\training_set`.
+If it is interrupted, or you want more pictures later, run it again and it goes on.
+After changing the map, the fires or the labels, delete or rename the folder first,
+because old and new pictures would otherwise mix.
+
+- Each scene has its own fire (2 to 60 minutes old), wind and smoke. One in eight has no fire.
+- Each picture has its own view (35 to 120 m above the ground, looking 25 to 88 degrees
+  down), daytime sun and haze (one can see 1 to 20 km).
+- `train`, `val` and `test` come from different parts of the map, at least 300 m apart.
+  Distant hills in the background can still show another part.
+- In the label pictures 255 means "leave this pixel out". `about.json` lists the fuel
+  numbers, `index.csv` says how each picture was made, and `preview.jpg` shows a few.
+
+`lustra/sim/dataset.py` has all these ranges at the top.
+
 ## How it fits together
 
 | File | Role |
@@ -106,6 +125,7 @@ where `flames` or `smoke` is set when training on them, or the model learns to g
 | `lustra/sim/clock.py` | Reads Unreal's time from the depth image |
 | `lustra/sim/smoke_mask.py` | How much smoke covers each pixel |
 | `lustra/sim/labels.py` | Training labels |
+| `lustra/sim/dataset.py` | Saves training pictures with labels |
 | `lustra/world/terrain.py` | The ground: heights, cover, ray casting |
 | `lustra/world/plants.py` | Where the trees, shrubs, grass and rocks stand |
 | `lustra/world/models.py` | The models, built in code |

@@ -526,7 +526,10 @@ def build_level(level, meshes, scorch):
     sky.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)
     sky.light_component.set_editor_property("real_time_capture", True)
     haze = spawn(unreal.ExponentialHeightFog)
+    # lustra/sim/unreal.py moves it up and down to change how far one can see.
+    haze.root_component.set_mobility(unreal.ComponentMobility.MOVABLE)
     haze.component.set_editor_property("fog_density", 0.004)
+    haze.component.set_editor_property("fog_height_falloff", 0.2)
 
     if not levels.save_current_level():
         raise RuntimeError(f"Could not save {LEVEL_PATH}")

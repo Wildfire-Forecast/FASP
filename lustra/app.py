@@ -8,10 +8,13 @@ from collections import deque
 
 import cv2
 import numpy as np
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 from .accuracy.forecast_log import append_forecast
 from .accuracy.ground_truth import FIRE_SPAWN_SPECS
 from .config import get_project_paths
+from .dashboard import Dashboard
 from .prediction import PredictionEngine, SpreadObserver
 from .prediction.weather import WeatherSnapshot
 from .sim import StereoCameraConfig, UnrealSim
@@ -25,6 +28,20 @@ from .world.terrain import ORIGIN_LAT, ORIGIN_LON, ForecastTerrain, load_izmir
 
 os.environ["KMP_WARNINGS"] = "0"
 
+NO_KEY = 255  # what cv2.waitKey gives, in its last byte
+
+
+def _merged(rings):
+    """Total area of some outlines and the outlines of their union, so shared ground counts once."""
+    union = unary_union([Polygon(r).buffer(0) for r in rings if len(r) >= 3])
+    parts = [p for p in getattr(union, "geoms", [union]) if p.geom_type == "Polygon" and not p.is_empty]
+    return union.area, [[[round(x, 1), round(y, 1)] for x, y in p.exterior.coords[:-1]] for p in parts]
+
+
+def _number(value):
+    """JSON has no NaN."""
+    return None if value is None or not np.isfinite(value) else float(value)
+
 
 class LustraApp:
     def __init__(self, verbose=False, drone_height_m=45.0, origin_lat=ORIGIN_LAT, origin_lon=ORIGIN_LON,
@@ -36,7 +53,6 @@ class LustraApp:
         self._init_origin_lat = float(origin_lat)
         self._init_origin_lon = float(origin_lon)
         self.left_window_name = "Left Eye (Reference)"
-        self.default_window_name = "Lustra (Default View)"
         self.paths = get_project_paths()
         os.makedirs(self.paths.captured_images_dir, exist_ok=True)
 
@@ -105,7 +121,10 @@ class LustraApp:
         self.current_left_target = self.cam_target.copy()
         self.current_left_depth_m = None
         self.current_left_fire_ids = None
-        self.controls_panel = self.make_controls_panel()
+        self.dashboard = None
+        self._frames_per_s = None
+        self._pictures_saved = 0
+        self._true_outlines = []
         # Defaults to where the simulated terrain really is (south of Buca/İzmir).
         # Override per launch via --origin-lat / --origin-lon.
         self.map_origin_lat = self._init_origin_lat
@@ -148,7 +167,6 @@ class LustraApp:
         )
         self._fire_map_interval_s = 1.0
         self._last_fire_map_write = 0.0
-        self._fire_snapshot = []
         self._origin_command_path = os.path.join(self.paths.root_dir, "origin_command.json")
         self._origin_command_seq = -1
         # Clean any stale command from a previous session so a leftover file
@@ -181,6 +199,7 @@ class LustraApp:
         self._last_prediction_at = 0.0
         self._latest_prediction_geojson = {"type": "FeatureCollection", "features": []}
         self._latest_weather_block = None
+        self._latest_prediction_at = 0.0
         self._prediction_thread = None
         self._prediction_lock = threading.Lock()
 
@@ -199,34 +218,9 @@ class LustraApp:
         indices = [int(re.match(r"rect_left_(\d+)\.png", f).group(1)) for f in existing]
         return max(indices) + 1
 
-    def make_controls_panel(self):
-        panel = np.full((260, 420, 3), 18, dtype=np.uint8)
-        lines = [
-            "Controls",
-            "W/X: forward/back",
-            "A/D: left/right",
-            "R/F: up/down",
-            "C: save ground point",
-            "T: save images",
-            "G: stereo windows (verbose)",
-            "Q: quit",
-        ]
-        y = 34
-        for i, line in enumerate(lines):
-            scale = 0.75 if i == 0 else 0.58
-            color = (220, 230, 255) if i == 0 else (225, 225, 225)
-            thickness = 2 if i == 0 else 1
-            cv2.putText(panel, line, (18, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, thickness)
-            y += 34 if i == 0 else 28
-        return panel
-
     def _show_clean_window(self, name, image):
         cv2.namedWindow(name, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
         cv2.imshow(name, image)
-
-    def _show_default_window(self, image):
-        cv2.namedWindow(self.default_window_name, cv2.WINDOW_AUTOSIZE)
-        cv2.imshow(self.default_window_name, image)
 
     def _load_detector_worker(self):
         try:
@@ -266,8 +260,10 @@ class LustraApp:
         # Only what the camera could see: depth ends at max_depth_m, but smoke shows from further away.
         reach_m = self.camera.max_depth_m
         self.sim.show(self.fires.scene(elapsed_s, self.base_eye_pos[:2], reach_m, 3 * reach_m))
+        truths = self.fires.truth(elapsed_s)
+        self._true_outlines = [ring for truth in truths for ring in truth.outlines]
         with open(self.true_outlines_jsonl, "a", encoding="utf-8") as f:
-            for gt, truth in zip(self.fire_ground_truth, self.fires.truth(elapsed_s)):
+            for gt, truth in zip(self.fire_ground_truth, truths):
                 gt["center_xy"], gt["radius_m"] = truth.center_xy, truth.radius_m
                 f.write(json.dumps({
                     "timestamp_unix": timestamp_s,
@@ -281,7 +277,7 @@ class LustraApp:
         print("Intrinsics:", "fx=", self.fx, "fy=", self.fy, "cx=", self.cx, "cy=", self.cy)
         print("Mode:", "VERBOSE (-v)" if self.verbose else "DEFAULT")
         print(f"Drone height above the ground (m): {self.drone_height_m:.2f}")
-        print("------ Drone Controls (click the Lustra window first) -----")
+        print("------ Drone Controls (in the Lustra window) -----")
         print("Press 'w' to move forwards.")
         print("Press 'x' to move backwards.")
         print("Press 'a' to move left.")
@@ -614,52 +610,77 @@ class LustraApp:
             self.pending_click_point = (x, y)
             print(f"Clicked pixel: ({x}, {y})")
 
-    def on_mouse_default_view(self, event, x, y, flags, param):
-        del param
-        if event == cv2.EVENT_LBUTTONDOWN and 0 <= x < self.width and 0 <= y < self.height:
-            self.on_mouse(event, x, y, flags, None)
+    def read_keys(self):
+        """Codes of the keys pressed since the last frame, and the click if there was one."""
+        if self.dashboard is None:
+            return [cv2.waitKey(1) & 0xFF]
+        click = self.dashboard.take_click()
+        if click is not None:
+            self.on_mouse(cv2.EVENT_LBUTTONDOWN, int(click[0] * self.width), int(click[1] * self.height), 0, None)
+        return [ord(k) for k in self.dashboard.take_keys()] or [NO_KEY]
 
-    def make_default_view_panel(self, debug_left, topdown_map, fire_snapshot):
-        depth_panel = self.make_depth_comparison_panel()
-        left_h, left_w = debug_left.shape[:2]
-        right_w = left_w
-        v_spacer = np.full((left_h, 8, 3), 35, dtype=np.uint8)
-        h_spacer = np.full((8, right_w, 3), 35, dtype=np.uint8)
+    def dashboard_state(self, detections, fire_polygons, dry_geojson, fire_geojson, view_xy, now):
+        """Everything the page shows for this frame. Positions are (x, y) in metres, x east and y north."""
+        to_xy = self.fire_tracker.lonlat_converter()
 
-        top_h = int((left_h - 8) * 0.40)
-        bottom_h = left_h - 8 - top_h
+        def rounded(ring):
+            return [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in ring]
 
-        top_block = np.full((top_h, right_w, 3), 18, dtype=np.uint8)
-        pad = 10
-        map_w = int(right_w * 0.52)
-        map_h = max(80, top_h - (2 * pad))
-        topdown_resized = cv2.resize(topdown_map, (map_w, map_h), interpolation=cv2.INTER_LINEAR)
-        top_block[pad : pad + map_h, pad : pad + map_w] = topdown_resized
+        def mapped(geojson):
+            return [{"id": f["properties"]["track_id"], "confidence": f["properties"]["confidence"],
+                     "outline": rounded(to_xy(p) for p in f["geometry"]["coordinates"][0][:-1])}
+                    for f in geojson["features"] if f["geometry"]["type"] == "Polygon"]
 
-        controls = [
-            "Controls",
-            "W/X: forward/back",
-            "A/D: left/right",
-            "R/F: up/down",
-            "C: save ground point",
-            "T: save images",
-            "Q: quit",
-        ]
-        text_y = 24
-        for i, line in enumerate(controls):
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            scale = 0.56 if i == 0 else 0.45
-            color = (220, 230, 255) if i == 0 else (220, 220, 220)
-            thickness = 2 if i == 0 else 1
-            (tw, th), _ = cv2.getTextSize(line, font, scale, thickness)
-            tx = max(map_w + 2 * pad, right_w - pad - tw)
-            cv2.putText(top_block, line, (tx, text_y), font, scale, color, thickness)
-            text_y += th + (8 if i == 0 else 7)
-
-        depth_resized = cv2.resize(depth_panel, (right_w, bottom_h), interpolation=cv2.INTER_LINEAR)
-        right_column = np.vstack([top_block, h_spacer, depth_resized])
-
-        return np.hstack([debug_left, v_spacer, right_column])
+        with self._prediction_lock:
+            forecast, weather, forecast_at = (
+                self._latest_prediction_geojson, self._latest_weather_block, self._latest_prediction_at)
+        fires = mapped(fire_geojson)
+        ahead = {}
+        for f in forecast["features"]:
+            horizon = ahead.setdefault(f["properties"]["horizon_min"], {"outlines": [], "speed_factors": []})
+            horizon["outlines"].append(rounded(to_xy(p) for p in f["geometry"]["coordinates"][0][:-1]))
+            horizon["speed_factors"].append(f["properties"]["speed_factor"])
+        horizons = []
+        for minutes, horizon in sorted(ahead.items()):
+            area_m2, outlines = _merged(horizon["outlines"])
+            horizons.append({"minutes": minutes, "area_m2": area_m2, "outlines": outlines,
+                             "speed_factor": max(horizon["speed_factors"])})
+        errors = np.array(self.clicked_abs_errors_m, dtype=np.float32)
+        ground = self.clicked_ground_point
+        return {
+            "phase": "running",
+            "fires_burning_s": now - self._fires_lit_at,
+            "frames_per_s": self._frames_per_s,
+            "detector": "failed" if self._detector_error else "ready" if self._detector_ready else "loading",
+            "origin": {"lat": self.map_origin_lat, "lon": self.map_origin_lon},
+            "map_half_size_m": self.terrain.half_size_m,
+            "drone": {"xy": rounded([self.base_eye_pos])[0], "height_m": self.drone_height_m,
+                      "target_xy": rounded([self.cam_target])[0], "view": rounded(view_xy or [])},
+            "camera": {"width": self.width, "height": self.height},
+            "detections": [{k: d[k] for k in ("x1", "y1", "x2", "y2", "conf", "class_name", "range_m")}
+                           for d in detections],
+            "seen_now": [rounded(d["polygon_xy"]) for d in fire_polygons],
+            "fires": fires,
+            "fire_area_m2": _merged(f["outline"] for f in fires)[0],
+            "dry": mapped(dry_geojson),
+            "forecast": {
+                "age_s": now - forecast_at,
+                "horizons": horizons,
+            },
+            "weather": weather,
+            "true_outlines": [rounded(ring) for ring in self._true_outlines],
+            "saved_points": rounded(p["world"] for p in self.saved_ground_points),
+            "range_check": {
+                "pixel": self.clicked_point,
+                "ground_xy": None if ground is None else rounded([ground])[0],
+                "stereo_m": _number(self.clicked_range_value),
+                "true_m": _number(self.last_clicked_comparison and self.last_clicked_comparison["true_range_m"]),
+                "errors_m": [round(float(e), 2) for e in errors[-60:]],
+                "count": len(errors),
+                "median_error_m": _number(np.median(errors)) if len(errors) else None,
+            },
+            "pictures_saved": self._pictures_saved,
+        }
 
     def compute_camera_footprint(self, max_range_m=150.0):
         """Project the four image corners onto the ground plane, clipped to
@@ -920,6 +941,7 @@ class LustraApp:
             return
         with self._prediction_lock:
             self._latest_prediction_geojson = predicted
+            self._latest_prediction_at = timestamp_s
             self._latest_weather_block = weather_block
 
     def process_click(self, debug_left, depth_m):
@@ -1002,9 +1024,9 @@ class LustraApp:
         self.drone_height_m = float(self.base_eye_pos[2] - self.terrain.height(*self.base_eye_pos[:2]))
 
     def handle_save(self, key, debug_left, img_right, depth_vis_u8, disp_vis_u8):
-        active_window = self.left_window_name if self.verbose else self.default_window_name
         if key != ord("t"):
-            cv2.setWindowTitle(active_window, active_window)
+            if self.verbose:
+                cv2.setWindowTitle(self.left_window_name, self.left_window_name)
             return
 
         l_filename = os.path.join(self.paths.captured_images_dir, f"rect_left_{self.img_counter}.png")
@@ -1022,21 +1044,47 @@ class LustraApp:
         print("Right:", r_filename)
         print("Depth:", d_filename)
         print("Disp :", s_filename)
-        cv2.setWindowTitle(active_window, "SAVED! - SAVED! - SAVED!")
+        if self.verbose:
+            cv2.setWindowTitle(self.left_window_name, "SAVED! - SAVED! - SAVED!")
         self.img_counter += 1
+        self._pictures_saved += 1
 
     def run(self):
+        if self.verbose:
+            self._run()
+            return
+        self.dashboard = Dashboard()
+        print(f"[startup] Lustra's window: {self.dashboard.url}", flush=True)
+        self.dashboard.open_browser()
+        self.dashboard.publish({"phase": "starting", "message": "Connecting to Unreal"})
+        message = "Lustra stopped because of an error. The terminal has the details."
+        try:
+            self._run()
+            message = "Lustra has stopped"
+        finally:
+            self.dashboard.close(message)
+            self.dashboard = None
+
+    def _run(self):
         print("[startup] Starting simulation...", flush=True)
         self.setup_simulation()
         print("[startup] World ready.", flush=True)
         self.print_controls()
         self._start_detector_loading()
 
+        frame_started = time.monotonic()
         while True:
-            key = cv2.waitKey(1) & 0xFF
-            self.handle_movement(key)
+            now = time.monotonic()
+            if self.frame_i > 1:
+                rate = 1.0 / max(now - frame_started, 1e-3)
+                self._frames_per_s = rate if self._frames_per_s is None else 0.9 * self._frames_per_s + 0.1 * rate
+            frame_started = now
 
-            if key == ord("g"):
+            keys = self.read_keys()
+            for key in keys:
+                self.handle_movement(key)
+
+            if ord("g") in keys:
                 self.show_stereo = not self.show_stereo
 
             self.update_fires(time.time())
@@ -1108,6 +1156,7 @@ class LustraApp:
                 yolo_ground_polygons.append(ground_poly)
 
                 fire_range_m = self.estimate_range_from_bbox_edges(depth_m, x1, y1, x2, y2)
+                det["range_m"] = _number(fire_range_m)
                 if np.isfinite(fire_range_m):
                     label = f"{class_name} {conf:.2f} | {fire_range_m:.2f} m"
                 else:
@@ -1150,7 +1199,7 @@ class LustraApp:
                         else:
                             dry_polygons.append(entry)
 
-            if key == ord("c"):
+            if ord("c") in keys:
                 if self.clicked_ground_point is not None:
                     self.saved_ground_points.append(
                         {
@@ -1174,50 +1223,52 @@ class LustraApp:
             cv2.circle(debug_left, (320, 240), 5, (255, 0, 255), -1)
             cv2.circle(debug_left, (380, 280), 5, (255, 255, 0), -1)
 
-            topdown = draw_topdown_map(
-                drone_pos=self.base_eye_pos,
-                target_pos=self.cam_target,
-                saved_points=self.saved_ground_points,
-                clicked_ground_point=self.clicked_ground_point,
-                yolo_ground_polygons=yolo_ground_polygons,
-                map_size_px=800,
-                world_half_extent=120.0,
-                center_xy=(float(self.base_eye_pos[0]), float(self.base_eye_pos[1])),
-            )
-
             footprint_xy, footprint_reliability = self.compute_camera_footprint()
             frame_weight = float(footprint_reliability) * float(valid_ratio)
             # Fires are detected and mapped beyond the decay cap, so the spread
             # observer needs the whole view to tell new fire from newly seen fire.
             view_xy, _ = self.compute_camera_footprint(max_range_m=math.inf)
+            now = time.time()
             self.update_fire_map(
                 fire_polygons,
                 dry_polygons,
                 footprint_xy,
                 frame_weight,
-                time.time(),
+                now,
                 view_xy,
             )
 
             if self.verbose:
+                topdown = draw_topdown_map(
+                    drone_pos=self.base_eye_pos,
+                    target_pos=self.cam_target,
+                    saved_points=self.saved_ground_points,
+                    clicked_ground_point=self.clicked_ground_point,
+                    yolo_ground_polygons=yolo_ground_polygons,
+                    map_size_px=800,
+                    world_half_extent=120.0,
+                    center_xy=(float(self.base_eye_pos[0]), float(self.base_eye_pos[1])),
+                )
                 self._show_clean_window(self.left_window_name, debug_left)
                 cv2.setMouseCallback(self.left_window_name, self.on_mouse)
                 self._show_clean_window("Right Eye (Shifted)", img_right)
                 self._show_clean_window("Top-Down Map", topdown)
                 self._show_clean_window("Depth Comparison", self.make_depth_comparison_panel())
             else:
-                default_panel = self.make_default_view_panel(debug_left, topdown, self._fire_snapshot)
-                self._show_default_window(default_panel)
-                cv2.setMouseCallback(self.default_window_name, self.on_mouse_default_view)
+                self.dashboard.publish(
+                    self.dashboard_state(detections, fire_polygons, self.dry_tracker.to_geojson(now),
+                                         self.fire_tracker.to_geojson(now), view_xy, now),
+                    img_left)
 
             if self.verbose and self.show_stereo:
                 self._show_clean_window("Disparity", disp_vis_u8)
                 self._show_clean_window("Depth (0-80m, invalid=white)", depth_vis_u8)
 
-            self.handle_save(key, debug_left, img_right, depth_vis_u8, disp_vis_u8)
+            self.handle_save(ord("t") if ord("t") in keys else NO_KEY, debug_left, img_right, depth_vis_u8, disp_vis_u8)
 
-            if key == ord("q"):
+            if ord("q") in keys:
                 break
 
         self.sim.clear_fires()
-        cv2.destroyAllWindows()
+        if self.verbose:
+            cv2.destroyAllWindows()

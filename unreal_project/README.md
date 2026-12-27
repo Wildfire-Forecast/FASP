@@ -37,8 +37,9 @@ Fires spread with the wind by default. `python main.py --help` lists the options
 for wind, seed and fires that stay put. The true outlines are logged to
 `captured_images/true_fire_outlines.jsonl`.
 
-Both commands start the level when it isn't running. Click the Lustra window before using
-the keyboard controls.
+Both commands start the level when it isn't running. Lustra opens as a page in the web
+browser, at http://127.0.0.1:8760/, and works without internet. Click the page before using
+the keyboard. `python main.py -v` shows the separate debugging windows instead.
 
 The fires burn for up to three simulated hours. At the default wind they are still
 inside the map after an hour, so 15, 30 and 60 minute forecasts can be scored.

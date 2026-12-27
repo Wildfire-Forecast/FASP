@@ -34,7 +34,7 @@ import numpy as np
 from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
-from ..app import LustraApp
+from ..app import NO_KEY, LustraApp
 from ..config import get_project_paths
 from ..prediction import PredictionEngine, SpreadObserver
 from ..prediction.weather import WeatherSnapshot
@@ -143,18 +143,11 @@ class PilotedApp(LustraApp):
             self._last_photo_s = now
             cv2.imwrite(os.path.join(self.out_dir, f"view_{now - self._fires_lit_at:03.0f}s.jpg"), debug_left)
 
+    def read_keys(self):
+        return [ord("q") if time.time() - self._fires_lit_at > self.duration_s else NO_KEY]
+
     def fly(self):
-        wait_key = cv2.waitKey
-
-        def quit_when_done(delay):
-            wait_key(delay)
-            return ord("q") if time.time() - self._fires_lit_at > self.duration_s else 255
-
-        cv2.waitKey = quit_when_done
-        try:
-            self.run()
-        finally:
-            cv2.waitKey = wait_key
+        self.run()
         if self._prediction_thread is not None:
             self._prediction_thread.join()
 

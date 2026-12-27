@@ -8,10 +8,11 @@ A 4 x 4 km pine forest south of Buca, Izmir. The simulator's (0, 0, 0) is the gr
 | `canopy_dm.png` | Tree height, decimetres | [Meta and World Resources Institute canopy height maps](https://registry.opendata.aws/dataforgood-fb-forests/), CC BY 4.0 |
 | `cover.png` | Ground cover classes | [ESA WorldCover 2021 v200](https://esa-worldcover.org), CC BY 4.0. Contains modified Copernicus Sentinel data (2021) |
 | `photo.png`, `far_photo.jpg` | Satellite colour, 16 August 2018 | Contains modified Copernicus Sentinel data (2018) |
+| `map_photo_*.jpg` | Bird's-eye photo behind the app's map, 0.5 m per pixel | `photo.png`, sharpened with the level's own trees and shadows by `make_map_photo.py`. Contains modified Copernicus Sentinel data (2018) |
 | Everything else | Plant, ground, flame and smoke textures | Drawn by the `make_*.py` scripts here; same licence as the repository |
 
 `python izmir_map/download.py` makes the first five again, for example after moving the
-origin in `lustra/world/terrain.py`.
+origin in `lustra/world/terrain.py`. Then run `python izmir_map/make_map_photo.py`, also after changing the plants.
 
 ## What is real and what isn't
 

@@ -189,13 +189,17 @@ def check_places(sim: UnrealSim, labeller: Labeller, terrain: Terrain, output_di
     fires = Fires.spreading([FireSpawnSpec("grass", GRASS_FIRE_XY, 6.0)], terrain, Wind(4.0, 270.0))
     scene = dataclasses.replace(fires.scene(GRASS_FIRE_AGE_S, GRASS_FIRE_XY, 500.0, 0.0), smoke={})
     for picture_number, (aside, height_m) in enumerate(((60.0, 40.0), (70.0, 90.0))):
+        look = view((GRASS_FIRE_XY[0] - aside, GRASS_FIRE_XY[1]), GRASS_FIRE_XY, height_m)
+        # Sunlit straw has the colour of flames too, so only count what the flames change.
+        sim.show(dataclasses.replace(scene, flames={}), time_limit_s=600.0)
+        time.sleep(1.0)
+        without = brightness(sim.capture(*look).left_bgr)
         sim.show(scene, time_limit_s=600.0)
         time.sleep(1.0)
-        # Look at the slow, rear edge, where the line is closest to the start.
-        frame = sim.capture(*view((GRASS_FIRE_XY[0] - aside, GRASS_FIRE_XY[1]), GRASS_FIRE_XY, height_m))
+        frame = sim.capture(*look)
         labels = sim.label(labeller, frame)
         columns.append((frame, labels))
-        match = overlap(labels.flames, looks_like_flame(frame.left_bgr))
+        match = overlap(labels.flames, looks_like_flame(frame.left_bgr) & (np.abs(brightness(frame.left_bgr) - without) > 25))
         ok = match > 0.5
         all_ok &= ok
         print(f"{'PASS' if ok else 'FAIL'}  grass fire {picture_number + 1}: {sum(b.line_m is not None for b in scene.flames.values())} pieces of a line, "

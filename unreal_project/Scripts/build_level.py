@@ -329,7 +329,7 @@ for (int i = 0; i < 2; i++) {
 return lerp(float3(0.012, 0.011, 0.010), float3(0.075, 0.072, 0.068), smoothstep(0.5, 0.95, ash));
 """, At=m.node(unreal.MaterialExpressionWorldPosition))
     m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
-    m.code("MP_OPACITY", 1, "float2 edge = smoothstep(0, 0.2, 0.5 - abs(UV - 0.5)); return 0.9 * edge.x * edge.y;", UV=m.uv(0))
+    m.code("MP_OPACITY", 1, "float2 edge = smoothstep(0, 0.2, 0.5 - abs(UV - 0.5)); return 0.97 * edge.x * edge.y;", UV=m.uv(0))
     material = m.finish()
 
     factory = unreal.BlueprintFactory()

@@ -45,6 +45,9 @@ IGNITION_RADIUS_M = 6.0
 MAX_SPREAD_S = 3 * 3600.0
 # Low fires burn as a line that moves in steps of this many seconds.
 LINE_STEP_S = 4.0
+# The ground behind that line is blackened this far in, less often. Whole blocks are black further in.
+SCORCH_STEP_S = 8.0
+SCORCH_DEPTHS_M = (6.0, 12.0, 18.0, 24.0)
 MAX_SLOPE_DEG = 20.0  # the uphill rule isn't tested on steeper ground
 
 # Share of the 10 m wind speed the head reaches.
@@ -92,12 +95,21 @@ class FlameBlock:
 
 
 @dataclass(frozen=True)
+class ScorchBlock:
+    """Burnt ground: a square block, or a piece behind a burning line."""
+
+    position: Tuple[float, float, float]
+    yaw_rad: float = 0.0
+    size_m: Tuple[float, float] = (SCORCH_BLOCK_M, SCORCH_BLOCK_M)  # along its x axis (east before it is turned), and across
+
+
+@dataclass(frozen=True)
 class BurningScene:
     """Everything of the fires that should be standing in the level at one moment."""
 
     flames: Dict[Hashable, FlameBlock]  # blocks by (row, column), pieces of a line by (row, column, "line")
     smoke: Dict[Tuple[int, int], Tuple[float, float, float]]
-    scorched: Dict[Tuple[int, int], Tuple[float, float, float]]
+    scorched: Dict[Hashable, ScorchBlock]  # like the flames
 
 
 def slope_factor(slope_deg):
@@ -179,11 +191,26 @@ class Fires:
             for r, c in self._active(self._smoke_start, self._smoke_end, elapsed_s, near_xy, SMOKE_BLOCK_M, smoke_range_m)
         }
         scorched = {
-            (r, c): self._ground_point(r, c, SCORCH_BLOCK_M)
+            (r, c): ScorchBlock(self._ground_point(r, c, SCORCH_BLOCK_M))
             for r, c in self._active(self._scorch_at, np.full_like(self._scorch_at, np.inf), elapsed_s, near_xy,
                                      SCORCH_BLOCK_M, flame_range_m)
         }
+        at_s = SCORCH_STEP_S * math.floor(elapsed_s / SCORCH_STEP_S)
+        scorched.update({key: self._behind(line, at_s) for key, line in self._lines(at_s, near_xy, flame_range_m).items()})
         return BurningScene(flames, smoke, scorched)
+
+    def _behind(self, line: FlameBlock, at_s: float) -> ScorchBlock:
+        """The burnt ground between a piece of a burning line and the blocks that are all black."""
+        x, y, _ = line.position
+        inwards = math.sin(line.yaw_rad), -math.cos(line.yaw_rad)
+        depth = SCORCH_DEPTHS_M[0]
+        for further in SCORCH_DEPTHS_M[1:]:  # stop at the other side of a small fire
+            row, col = (int((v + further * d + self.terrain.half_size_m) // self.cell_m) for v, d in ((y, inwards[1]), (x, inwards[0])))
+            if not (0 <= row < self._cells and 0 <= col < self._cells) or at_s < self.arrival_s[row, col] < math.inf:
+                break
+            depth = further
+        x, y = x + inwards[0] * (depth / 2 + 0.5), y + inwards[1] * (depth / 2 + 0.5)
+        return ScorchBlock((x, y, self.terrain.height(x, y)), line.yaw_rad, (line.line_m + 1.5, depth))
 
     def _lines(self, at_s: float, near_xy: XY, range_m: float) -> Dict[Tuple[int, int, str], FlameBlock]:
         """Where the edge of the fire runs through grass, cut into pieces that join up.

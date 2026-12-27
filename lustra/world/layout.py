@@ -4,6 +4,8 @@
 FLAME_BLOCK_M = 8.0
 SMOKE_BLOCK_M = 32.0
 SCORCH_BLOCK_M = 16.0
+# The decal that blackens a block is this much larger, because it fades out towards its edges.
+SCORCH_DECAL_M, SCORCH_FADE = 22.0, 0.2
 # There is a model for each of these flame heights, stretched a little to fit heights in between.
 FLAME_HEIGHTS_M = (1.5, 2.5, 4.0, 6.5, 10.0, 15.0, 22.0, 32.0)
 # Fire in grass is a line instead. Its models are this long, and stretched to fit.

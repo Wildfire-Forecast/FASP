@@ -32,7 +32,7 @@ import numpy as np
 
 from ..accuracy.ground_truth import FireSpawnSpec
 from ..config import get_project_paths
-from ..world.fires import IGNITION_RADIUS_M, BurningScene, Fires, FlameBlock, Wind
+from ..world.fires import IGNITION_RADIUS_M, BurningScene, Fires, ScorchBlock, FlameBlock, Wind
 from ..world.layout import FLAME_LINE_M
 from ..world.models import FLAME_MODELS
 from ..world.terrain import FOREST, GRASS, ORIGIN_LAT, SHRUB, Terrain, load_izmir
@@ -101,7 +101,7 @@ def make_scene(number: int, terrain: Terrain, seed: int) -> SceneSpec:
 def pick_view(rng, spec: SceneSpec, terrain: Terrain):
     """Camera and target: mostly at the flames, sometimes at burnt or untouched ground."""
     kind = rng.choice(["flames", "burnt", "around"], p=[0.6, 0.2, 0.2])
-    blocks = {"flames": [b.position for b in spec.scene.flames.values()], "burnt": list(spec.scene.scorched.values())}.get(kind, [])
+    blocks = {"flames": [b.position for b in spec.scene.flames.values()], "burnt": [b.position for b in spec.scene.scorched.values()]}.get(kind, [])
     near = [p for p in blocks if math.dist(p[:2], spec.focus_xy) < 200.0]
     x, y = near[rng.integers(len(near))][:2] if near else np.add(spec.focus_xy, rng.uniform(-250, 250, 2))
     height = math.exp(rng.uniform(*np.log(HEIGHTS_M)))
@@ -173,7 +173,7 @@ class Recorder:
                   for i, (height, line_m) in enumerate([(m.height_m, FLAME_LINE_M if m.in_line else None) for m in FLAME_MODELS])}
         middle = np.array([7.5 * len(flames), 0.0, self.terrain.height(7.5 * len(flames), 0.0)])
         self.sim.clear_fires()
-        self.sim.show(BurningScene(flames, {(0, 0): tuple(middle)}, {(0, 0): tuple(middle)}), time_limit_s=60.0)
+        self.sim.show(BurningScene(flames, {(0, 0): tuple(middle)}, {(0, 0): ScorchBlock(tuple(middle))}), time_limit_s=60.0)
         for _ in range(10):
             self.sim.capture(middle + [0.0, -90.0, 60.0], middle)
             time.sleep(1.0)

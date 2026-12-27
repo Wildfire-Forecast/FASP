@@ -13,6 +13,7 @@ import numpy as np
 
 from ..vision.camera import get_parallel_stereo_views
 from ..world.fires import BurningScene, Wind
+from ..world.layout import SCORCH_BLOCK_M
 from ..world.models import flame_model
 from .clock import read_clock
 from .config import LEFT_CAMERA, RIGHT_CAMERA, VEHICLE_NAME, StereoCameraConfig
@@ -137,8 +138,8 @@ class UnrealSim:
         deadline = time.monotonic() + time_limit_s
         for (kind, cell), name in list(self._spawned.items()):
             wanted = getattr(scene, kind)
-            # A line of flames moves on, while everything else stays where it is.
-            if cell not in wanted or (kind == "flames" and wanted[cell].line_m is not None and wanted[cell] != self.shown.flames[cell]):
+            # A line of flames moves on with the burnt ground behind it, while everything else stays where it is.
+            if cell not in wanted or (cell[-1] in ("line", "line2") and wanted[cell] != getattr(self.shown, kind)[cell]):
                 if time.monotonic() > deadline:
                     return
                 self.client.simDestroyObject(name)
@@ -153,16 +154,20 @@ class UnrealSim:
                 # Unreal's scale is north, east, up as the model lies before it is turned.
                 self._spawn("flames", cell, model.name, block.position, block.yaw_rad, (1.0, lengthen, stretch))
                 self.shown.flames[cell] = block
-        for kind, asset, yaw_rad, scale in (
-            ("smoke", "SM_LustraSmoke", self.wind_toward_rad, (1.0, self.smoke_lean, 1.0)),
-            ("scorched", "BP_LustraScorch", 0.0, (1.0, 1.0, 1.0)),
-        ):
-            for cell, position in getattr(scene, kind).items():
-                if time.monotonic() > deadline:
-                    return
-                if (kind, cell) not in self._spawned:
-                    self._spawn(kind, cell, asset, position, yaw_rad, scale)
-                    getattr(self.shown, kind)[cell] = position
+        for cell, position in scene.smoke.items():
+            if time.monotonic() > deadline:
+                return
+            if ("smoke", cell) not in self._spawned:
+                self._spawn("smoke", cell, "SM_LustraSmoke", position, self.wind_toward_rad, (1.0, self.smoke_lean, 1.0))
+                self.shown.smoke[cell] = position
+        for cell, block in scene.scorched.items():
+            if time.monotonic() > deadline:
+                return
+            if ("scorched", cell) not in self._spawned:
+                along, across = (size / SCORCH_BLOCK_M for size in block.size_m)
+                # Unreal scales the decal along its own axes: down, east and north before it is turned.
+                self._spawn("scorched", cell, "BP_LustraScorch", block.position, block.yaw_rad, (1.0, along, across))
+                self.shown.scorched[cell] = block
 
     def _spawn(self, kind: str, cell, asset: str, position, yaw_rad: float, scale) -> None:
         name = self.client.simSpawnObject(

@@ -54,7 +54,7 @@ HEIGHTS_M = (35.0, 120.0)
 LOOK_DOWN_DEG = (25.0, 88.0)
 MAX_ASIDE_M = 180.0
 VISIBILITIES_M = (1000.0, 20000.0)
-MIN_SUN_DEG = 15.0
+MIN_SUN_DEG = 25.0  # lower, the forest is almost black, because the camera's exposure is fixed
 MAX_TRIES = 30
 # Of the flames in the label, at least this share must have the colours of flames in the picture. Behind smoke, two thirds can be too pale.
 MIN_FLAMES_SEEN = 0.1

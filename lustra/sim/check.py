@@ -4,12 +4,14 @@
 
 Compares Unreal's ground with the map, looks at a two-minute-old fire from
 several sides, compares the fire labels with the flames in the picture, measures
-the stereo error, and saves the images to captured_images/sim_check.
+the stereo error and how fast large fires can be shown, and saves the images to
+captured_images/sim_check.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import os
 import sys
 import time
@@ -29,6 +31,7 @@ from . import SimulatorError, StereoCameraConfig, UnrealSim
 MIN_FIRE_PIXELS = 200
 VIEW_DISTANCES_M = (60.0, 100.0, 150.0)
 FIRE_AGE_S = 120.0
+SPEED_TEST_AGES_S = (900.0, 1800.0, 3600.0)
 GROUND_CHECKS_XY = ((0.0, 0.0), (1200.0, -700.0), (-900.0, 300.0), (600.0, 1500.0), (-1500.0, -1500.0))
 WORLD_UP = np.array([0.0, 0.0, 1.0])
 
@@ -76,6 +79,33 @@ def check_ground(sim: UnrealSim, terrain: Terrain, output_dir: str) -> bool:
     return all_ok
 
 
+def measure_speed(sim: UnrealSim, terrain: Terrain, fires: Fires, output_dir: str) -> None:
+    """Fly 45 m above the downwind edge of fires that have burned for a long time."""
+    views = []
+    for age_s in SPEED_TEST_AGES_S:
+        east_most = max((point for fire in fires.truth(age_s) for ring in fire.outlines for point in ring),
+                        key=lambda point: point[0])
+        x, y = float(east_most[0]) - 60.0, float(east_most[1])
+        eye = np.array([x, y, terrain.height(x, y) + 45.0])
+        target = np.array([x + 60.0, y, terrain.height(x + 60.0, y)])
+        # The same ranges as the app uses.
+        scene = fires.scene(age_s, eye[:2], sim.camera.max_depth_m, 3 * sim.camera.max_depth_m)
+        started = time.perf_counter()
+        sim.show(scene, time_limit_s=600.0)
+        shown_s = time.perf_counter() - started
+        sim.capture(eye, target)
+        times = []
+        for _ in range(10):
+            started = time.perf_counter()
+            frame = sim.capture(eye, target)
+            times.append(time.perf_counter() - started)
+        print(f"INFO  after {age_s / 60:.0f} min: {len(scene.flames)} flame, {len(scene.smoke)} smoke and "
+              f"{len(scene.scorched)} burnt blocks in range, shown in {shown_s:.1f} s, "
+              f"then {np.median(times) * 1000:.0f} ms per stereo frame")
+        views.append(frame.left_bgr)
+    cv2.imwrite(os.path.join(output_dir, "large_fires.jpg"), np.hstack(views))
+
+
 def run_check(host: str, port: int, output_dir: str) -> bool:
     camera, wind, terrain = StereoCameraConfig(), Wind(4.0, 270.0), load_izmir()
     sim = UnrealSim(camera, wind, host=host, port=port)
@@ -87,15 +117,17 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
     fires = Fires.spreading(FIRE_SPAWN_SPECS, terrain, wind)
     center = np.array(fires.truth(FIRE_AGE_S)[0].center_xy)
     scene = fires.scene(FIRE_AGE_S, center, camera.max_depth_m, camera.max_depth_m)
-    count = len(scene.flames) + len(scene.smoke) + len(scene.scorched)
+    # The labels don't take smoke into account, so compare them with the flames before adding it.
+    clear_scene = dataclasses.replace(scene, smoke={})
+    count = len(clear_scene.flames) + len(clear_scene.scorched)
     started = time.perf_counter()
-    sim.show(scene, time_limit_s=600.0)
+    sim.show(clear_scene, time_limit_s=600.0)
     print(f"Lighting one block takes {(time.perf_counter() - started) / count * 1000:.0f} ms ({count} blocks).")
     time.sleep(1.0)
 
     stereo = StereoProcessor((camera.width / 2.0) / np.tan(np.deg2rad(camera.fov_deg) / 2.0), camera.baseline_m)
     target = np.array([*center, terrain.height(*center)])
-    frame_times, views = [], []
+    frame_times, views, eyes = [], [], []
     for distance in VIEW_DISTANCES_M:
         for name, direction in (("west", (-0.77, 0.0)), ("south", (0.0, -0.77))):
             # 40 degrees above the horizon.
@@ -105,7 +137,7 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
             frame_times.append(time.perf_counter() - started)
 
             labelled, burning = frame.left_fire_ids >= 0, looks_like_flame(frame.left_bgr)
-            # Smoke hides some labelled flames, and flames flicker around their average shape.
+            # Flames flicker around their average shape.
             near_label = cv2.dilate(labelled.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
             stray = float((burning & ~near_label).sum()) / max(int(burning.sum()), 1)
             shown = float((labelled & burning).sum()) / max(int(labelled.sum()), 1)
@@ -124,9 +156,15 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
             overlay[labelled] = (255, 0, 255)
             cv2.imwrite(os.path.join(output_dir, f"fire_{distance:.0f}m_{name}.png"),
                         np.hstack([frame.left_bgr, frame.right_bgr, overlay]))
-            views.append(np.vstack([frame.left_bgr, overlay]))
-    cv2.imwrite(os.path.join(output_dir, "fires.jpg"), np.hstack(views))
+            views.append(overlay)
+            eyes.append(eye)
 
+    sim.show(scene, time_limit_s=600.0)
+    time.sleep(5.0)
+    smoky = [sim.capture(eye, target).left_bgr for eye in eyes]
+    cv2.imwrite(os.path.join(output_dir, "fires.jpg"), np.vstack([np.hstack(smoky), np.hstack(views)]))
+
+    measure_speed(sim, terrain, fires, output_dir)
     sim.clear_fires()
     print(f"Median capture time: {np.median(frame_times) * 1000:.0f} ms. Images: {output_dir}")
     print("All checks passed." if all_ok else "Some checks FAILED.")

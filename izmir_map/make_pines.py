@@ -209,7 +209,7 @@ def main(work_dir):
     for kind in ("Tall", "Young"):
         for number in range(3):
             height, trunk, branches = tree(kind, number + (0 if kind == "Tall" else 10))
-            result = {"height_m": np.float32(height), "trunk": trunk}
+            result = {"trunk": trunk}
             for level, (every, wider) in enumerate(((1, 1.0), (3, 1.7))):
                 result[f"cards{level}"], result[f"uvs{level}"] = cards_for(branches, frames, every, wider)
             # The whole tree from three sides and the top, for far away.
@@ -229,6 +229,8 @@ def main(work_dir):
                 cards.append(middle + SIGNS[:, :1] * half_a * right + SIGNS[:, 1:] * half_b * up)
                 spots.append(cell_uvs(cell, half_a, half_b, size))
             result["cards2"], result["uvs2"] = np.array(cards), np.array(spots)
+            # The needles reach above the stem, and the measured heights are of the needles.
+            result["height_m"] = result["cards0"][..., 2].max()
             name = f"Pine{kind}{number}"
             np.savez_compressed(os.path.join(OUTPUT, f"{name}.npz"), **{k: np.asarray(v, np.float32) for k, v in result.items()})
             cv2.imwrite(os.path.join(OUTPUT, f"{name}.png"), spread_colour(atlas), [cv2.IMWRITE_PNG_COMPRESSION, 9])

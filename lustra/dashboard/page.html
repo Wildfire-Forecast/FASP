@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lustra</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light;
+    --panel: #fbfcfa; --sunk: #eef1ec; --line: #d9dfd6;
+    --ink: #18211b; --ink-2: #566159;
+    --accent: #1f6b4a;
+    /* Marks on the map and the camera picture */
+    --fire: #ff4a1c; --ahead: #ffdf3d; --drone: #1a73e8;
+    --gap: 12px; --radius: 10px;
+    --shadow: 0 1px 2px rgb(16 28 20 / .18), 0 6px 20px rgb(16 28 20 / .16);
+    font: 14px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+  }
+  * { box-sizing: border-box; margin: 0; }
+  [hidden] { display: none !important; }
+  body { height: 100vh; overflow: hidden; background: var(--sunk); font-variant-numeric: tabular-nums; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--drone); outline-offset: 2px; }
+
+  #app { height: 100%; display: grid; grid-template: 52px minmax(0, 1fr) / minmax(0, 1fr) 372px; }
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 24px; padding: 0 16px;
+    background: var(--panel); border-bottom: 1px solid var(--line); white-space: nowrap; }
+  h1 { font-size: 18px; font-weight: 650; letter-spacing: -.01em; }
+  .fact { color: var(--ink-2); }
+  .fact b { color: var(--ink); font-weight: 600; }
+  #wind { display: flex; align-items: center; gap: 6px; }
+  #wind svg { width: 18px; height: 18px; }
+  #status { margin-left: auto; display: flex; gap: 20px; }
+  #stop { padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; }
+  #stop:hover { background: var(--sunk); }
+
+  /* The two pictures trade places: whichever is in #stage is large. */
+  #stage { position: relative; min-width: 0; overflow: hidden; background: #26352b; }
+  aside { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid var(--line); }
+  #small { position: relative; flex: 0 1 412px; min-height: 180px; overflow: hidden; background: #26352b; }
+  .picture { position: absolute; inset: 0; }
+  #map canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  #map canvas.dragging { cursor: grabbing; }
+  #camera { display: grid; place-items: center; }
+  #shot { position: relative; cursor: crosshair; }
+  #shot canvas { display: block; width: 100%; height: 100%; }
+  #swap { position: absolute; z-index: 3; bottom: var(--gap); right: var(--gap); padding: 6px 10px; }
+
+  .float { background: var(--panel); border-radius: 8px; box-shadow: var(--shadow); }
+  button.float:hover { background: var(--sunk); }
+  #layers { position: absolute; top: var(--gap); left: var(--gap); padding: 10px 12px; display: grid; gap: 6px; }
+  #layers label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  #layers input { accent-color: var(--accent); margin: 0; width: 15px; height: 15px; }
+  #layers i { width: 20px; height: 12px; border-radius: 3px; border: 2px solid; }
+  #zoom { position: absolute; right: var(--gap); bottom: 40px; display: grid; justify-items: end; gap: 8px; }
+  #zoom div { display: grid; overflow: hidden; }
+  #zoom div button { width: 36px; height: 34px; font-size: 20px; line-height: 1; }
+  #zoom div button:hover { background: var(--sunk); }
+  #zoom div button + button { border-top: 1px solid var(--line); }
+  #follow, #whole { padding: 7px 12px; }
+  #follow[aria-pressed=true] { background: var(--accent); color: #fff; }
+  #credit { position: absolute; right: 0; bottom: 0; padding: 3px 8px; font-size: 11px; color: var(--ink-2);
+    background: rgb(251 252 250 / .86); border-top-left-radius: 6px; }
+  #place { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); padding: 3px 10px; font-size: 12px;
+    background: rgb(251 252 250 / .86); border-radius: 6px 6px 0 0; }
+  .in-small #layers, .in-small #zoom, .in-small #credit, .in-small #place { display: none; }
+
+  #keys { position: absolute; left: var(--gap); bottom: 44px; padding: 10px; display: flex; gap: 14px; z-index: 2; }
+  #keys div { display: grid; grid-template-columns: repeat(3, 46px); gap: 4px; }
+  #keys div.pair { grid-template-columns: 58px; }
+  #keys button { height: 40px; border-radius: 6px; background: var(--sunk); line-height: 1.1; font-size: 11px;
+    color: var(--ink-2); user-select: none; touch-action: none; }
+  #keys kbd { display: block; font-family: inherit; font-size: 14px; font-weight: 650; color: var(--ink); }
+  #keys button:hover { background: #e2e8df; }
+  #keys button.down { background: var(--accent); color: #dcebe2; }
+  #keys button.down kbd { color: #fff; }
+
+  #facts { flex: 1 1 0; min-height: 0; overflow-y: auto; }
+  section { padding: 14px 16px; border-top: 1px solid var(--line); }
+  section:first-child { border-top: 0; }
+  h2 { font-size: 14px; font-weight: 650; margin-bottom: 6px; }
+  section > p { color: var(--ink-2); }
+  #fire { display: flex; align-items: baseline; gap: 10px; }
+  .big { font-size: 28px; font-weight: 600; letter-spacing: -.02em; line-height: 1.15; color: var(--ink); }
+  table { width: 100%; border-collapse: collapse; }
+  th { font-weight: 400; font-size: 12px; color: var(--ink-2); text-align: right; padding: 0 0 4px; }
+  td { padding: 5px 0; border-top: 1px solid var(--line); text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  td i { display: inline-block; width: 14px; height: 10px; margin-right: 8px; border-radius: 2px;
+    background: var(--ahead); border: 1px solid #8a7300; }
+  .note { margin-top: 8px; font-size: 12px; color: var(--ink-2); }
+  #errors { display: flex; align-items: flex-end; gap: 2px; height: 34px; margin-top: 10px; border-bottom: 1px solid var(--line); }
+  #errors span { flex: 0 1 8px; min-width: 2px; min-height: 2px; background: var(--drone); border-radius: 2px 2px 0 0; }
+  #actions { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
+  #actions button { flex: 1; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+  #actions button:hover:enabled { background: var(--sunk); }
+  #actions button:disabled { color: #8b958d; cursor: default; }
+
+  #cover { position: absolute; inset: 0; z-index: 9; display: grid; place-items: center; background: rgb(24 33 27 / .55); }
+  #cover p { max-width: 420px; padding: 18px 24px; font-size: 16px; text-align: center; }
+  #toast { position: absolute; z-index: 5; top: var(--gap); left: 50%; transform: translateX(-50%); padding: 8px 14px; }
+
+  @media (max-width: 1100px) { #app { grid-template-columns: minmax(0, 1fr) 310px; } header { gap: 16px; } .extra { display: none; } }
+  @media (max-height: 760px) { #small { flex-basis: 45%; } }
+  /* A small window, such as a remote desktop: smaller panels leave room for the map and the numbers. */
+  @media (max-height: 600px) {
+    #app { grid-template-rows: 44px minmax(0, 1fr); }
+    #small { min-height: 150px; }
+    section { padding: 8px 14px; }
+    h2 { margin-bottom: 2px; }
+    .big { font-size: 22px; }
+    td { padding: 2px 0; }
+    #actions { padding: 6px 14px; }
+    #actions button { padding: 4px; }
+    #layers { padding: 7px 10px; gap: 2px; font-size: 13px; }
+    #keys { padding: 6px; gap: 8px; }
+    #keys div { grid-template-columns: repeat(3, 32px); }
+    #keys div.pair { grid-template-columns: 32px; }
+    #keys button { height: 28px; font-size: 0; }
+    #zoom { gap: 6px; }
+    #zoom div button { height: 28px; }
+    #follow, #whole { padding: 5px 10px; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>Lustra</h1>
+    <span class="fact" id="clock"></span>
+    <span class="fact" id="wind"></span>
+    <span class="fact extra" id="weather"></span>
+    <div id="status">
+      <span class="fact" id="height"></span>
+      <span class="fact" id="detector"></span>
+      <span class="fact extra" id="rate"></span>
+    </div>
+    <button id="stop" title="Q">Stop</button>
+  </header>
+
+  <main id="stage">
+    <div class="picture" id="map">
+      <canvas aria-label="Satellite map with the drone, the mapped fire and the forecast"></canvas>
+      <div id="layers" class="float">
+        <label><input type="checkbox" data-layer="fire" checked><i style="border-color:var(--fire);background:rgb(255 74 28 / .4)"></i>Mapped fire</label>
+        <label><input type="checkbox" data-layer="ahead" checked><i style="border-color:#c9a800;background:rgb(255 223 61 / .4)"></i>Forecast</label>
+        <label><input type="checkbox" data-layer="view" checked><i style="border-color:var(--drone);background:rgb(26 115 232 / .25)"></i>Camera view</label>
+        <label><input type="checkbox" data-layer="dry" checked><i style="border-color:#7d5a2c;background:rgb(201 162 116 / .6)"></i>Dry vegetation</label>
+        <label title="The simulator's own outline, which the forecast never sees"><input type="checkbox" data-layer="truth"><i style="border-color:#566159;border-style:dashed"></i>True fire (simulator)</label>
+      </div>
+      <div id="zoom">
+        <button id="whole" class="float">Show whole forecast</button>
+        <button id="follow" class="float" aria-pressed="true">Follow drone</button>
+        <div class="float"><button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">&minus;</button></div>
+      </div>
+      <div id="place" hidden></div>
+      <div id="credit" title="Trees are drawn from the simulated forest">Contains modified Copernicus Sentinel data (2018)</div>
+    </div>
+    <div id="keys" class="float" aria-label="Fly the drone">
+      <div>
+        <span></span><button data-key="w" title="Forward"><kbd>W</kbd>forward</button><span></span>
+        <button data-key="a" title="Left"><kbd>A</kbd>left</button><button data-key="x" title="Back"><kbd>X</kbd>back</button><button data-key="d" title="Right"><kbd>D</kbd>right</button>
+      </div>
+      <div class="pair"><button data-key="r" title="Up"><kbd>R</kbd>up</button><button data-key="f" title="Down"><kbd>F</kbd>down</button></div>
+    </div>
+    <div id="toast" class="float" role="status" hidden></div>
+  </main>
+
+  <aside>
+    <div id="small" class="in-small">
+      <div class="picture" id="camera"><div id="shot"><canvas aria-label="Drone camera"></canvas></div></div>
+      <button id="swap" class="float" title="V">Enlarge camera</button>
+    </div>
+    <div id="facts">
+      <section>
+        <h2>Fire</h2>
+        <p id="fire">Waiting for the first picture.</p>
+      </section>
+      <section>
+        <h2>Forecast</h2>
+        <table id="ahead" hidden><thead><tr><th>In</th><th>Burnt area</th><th>Front moves</th></tr></thead><tbody></tbody></table>
+        <p class="note" id="ahead-note">Starts once a fire is on the map.</p>
+      </section>
+      <section>
+        <h2>Distance check</h2>
+        <p id="range">Click the camera picture to measure a distance.</p>
+        <div id="errors" hidden></div>
+        <p class="note" id="range-note" hidden></p>
+      </section>
+    </div>
+    <div id="actions">
+      <button data-tap="c" disabled title="Click the camera picture first">Save point (C)</button>
+      <button data-tap="t">Save pictures (T)</button>
+    </div>
+  </aside>
+</div>
+<div id="cover"><p class="float">Starting</p></div>
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const COLOR = { fire: '#ff4a1c', ahead: '#ffdf3d', drone: '#1a73e8', dry: '#7d5a2c' };
+const PHOTO_TILES = 4;
+const NARROWEST_M = 60;
+let state = null, picture = null;
+
+// ---------------------------------------------------------------- talking to the app
+
+const send = message => fetch('/input', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(message),
+}).catch(() => {});
+
+const held = new Set();
+setInterval(() => { if (held.size) send({ held: [...held] }); }, 250);
+
+function press(key) {
+  if (held.has(key)) return;
+  held.add(key);
+  send({ tapped: [key], held: [...held] });
+  $(`[data-key=${key}]`).classList.add('down');
+}
+function release(key) {
+  if (!held.delete(key)) return;
+  send({ held: [...held] });
+  $(`[data-key=${key}]`).classList.remove('down');
+}
+const releaseAll = () => [...held].forEach(release);
+
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if ('wxadrf'.includes(key) && key.length === 1) press(key);
+  else if (e.repeat) return;
+  else if (key === 'c' || key === 't') act(key);
+  else if (key === 'q') send({ tapped: ['q'] });
+  else if (key === 'v') swap();
+});
+addEventListener('keyup', e => release(e.key.toLowerCase()));
+addEventListener('blur', releaseAll);
+for (const button of document.querySelectorAll('[data-key]')) {
+  button.addEventListener('pointerdown', () => press(button.dataset.key));
+  for (const end of ['pointerup', 'pointerleave', 'pointercancel']) button.addEventListener(end, () => release(button.dataset.key));
+}
+for (const button of document.querySelectorAll('[data-tap]')) button.addEventListener('click', () => act(button.dataset.tap));
+$('#stop').addEventListener('click', () => send({ tapped: ['q'] }));
+
+function act(key) {
+  if (key === 'c' && !state?.range_check?.ground_xy) return;
+  send({ tapped: [key] });
+}
+
+let toastTimer;
+function toast(text) {
+  $('#toast').textContent = text;
+  $('#toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 2500);
+}
+
+function cover(text) {
+  $('#cover').hidden = !text;
+  if (text) $('#cover p').textContent = text;
+}
+
+async function listen() {
+  let version = -1;
+  for (;;) {
+    try {
+      const next = await (await fetch('/state?after=' + version, { signal: AbortSignal.timeout(6000) })).json();
+      if (next.version === version) continue;
+      version = next.version;
+      if (next.phase !== 'running') { cover(next.message); continue; }
+      if (next.has_picture) {
+        const image = new Image();
+        image.src = `/camera/${version}.jpg`;
+        // The picture can be gone if this page fell behind. Then keep the last one.
+        await image.decode().then(() => { picture = image; }, () => {});
+      }
+      const before = state;
+      state = next;
+      cover('');
+      show(before);
+    } catch {
+      if ($('#cover').hidden) cover('Lost contact with Lustra. This page reconnects when it runs again.');
+      version = -1;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- numbers
+
+const areaText = m2 => m2 < 9950 ? `${Math.round(m2).toLocaleString('en')} m²` : `${(m2 / 1e4).toLocaleString('en', { maximumFractionDigits: m2 < 1e5 ? 1 : 0, minimumFractionDigits: m2 < 1e5 ? 1 : 0 })} ha`;
+const distance = m => m < 995 ? `${Math.round(m / 10) * 10} m` : `${(m / 1000).toFixed(1)} km`;
+// Unit vector of where the wind blows to, and how far that way some outlines reach.
+function downwindOf(s) {
+  const from = (s.weather?.wind_direction_10m_deg ?? 270) * Math.PI / 180;
+  return [-Math.sin(from), -Math.cos(from)];
+}
+const reach = (outlines, s) => {
+  const [dx, dy] = downwindOf(s);
+  return outlines.flat().reduce((most, [x, y]) => Math.max(most, x * dx + y * dy), -Infinity);
+};
+const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const compass = deg => ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'][Math.round(deg / 45) % 8];
+const minutes = m => Number.isInteger(m) ? `${m} min` : `${m.toFixed(1)} min`;
+const b = text => Object.assign(document.createElement('b'), { textContent: text });
+
+function show(before) {
+  const s = state;
+  $('#clock').replaceChildren('Burning for ', b(clock(s.fires_burning_s)));
+  $('#height').replaceChildren('Drone ', b(`${s.drone.height_m.toFixed(0)} m`), ' above ground');
+  $('#detector').replaceChildren('Fire detector ', b({ ready: 'on', loading: 'loading', failed: 'not working' }[s.detector]));
+  $('#rate').replaceChildren(b(s.frames_per_s ? s.frames_per_s.toFixed(1) : '–'), ' pictures/s');
+  const w = s.weather;
+  if (w) {
+    const toward = w.wind_direction_10m_deg + 180;
+    $('#wind').innerHTML = `<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 1.5 14 15.5 9 12.5 4 15.5Z" fill="#18211b" transform="rotate(${Number(toward)} 9 9)"/></svg>`;
+    const text = document.createElement('span');
+    text.append('Wind ', b(`${w.wind_speed_10m_ms.toFixed(1)} m/s`), ` from the ${compass(w.wind_direction_10m_deg)}`);
+    $('#wind').append(text);
+    $('#weather').replaceChildren(b(`${w.temperature_c.toFixed(0)} °C`), ', ', b(`${w.relative_humidity_pct.toFixed(0)} %`), ' humidity');
+  }
+
+  const fires = s.fires.length;
+  if (fires) {
+    const line = document.createElement('span');
+    line.className = 'big';
+    line.textContent = areaText(s.fire_area_m2);
+    $('#fire').replaceChildren(line,
+      `in ${fires} ${fires === 1 ? 'fire' : 'fires'}, ` + (s.seen_now.length ? 'in view now' : 'not in view now'));
+  } else {
+    $('#fire').textContent = s.detector === 'ready' ? 'No fire mapped yet.' : s.detector === 'loading'
+      ? 'The fire detector is loading.' : 'The fire detector did not load, so no fire can be mapped. The terminal has the details.';
+  }
+
+  const horizons = fires ? s.forecast.horizons : [];
+  const front = fires ? reach(s.fires.map(f => f.outline), s) : 0;
+  $('#ahead').hidden = !horizons.length;
+  $('#ahead tbody').replaceChildren(...horizons.map((h, i) => {
+    const row = document.createElement('tr');
+    const swatch = document.createElement('i');
+    swatch.style.opacity = 1 - i * 0.6 / Math.max(horizons.length - 1, 1);
+    const cells = [minutes(h.minutes), areaText(h.area_m2), distance(Math.max(0, reach(h.outlines, s) - front))]
+      .map(text => Object.assign(document.createElement('td'), { textContent: text }));
+    cells[0].prepend(swatch);
+    row.append(...cells);
+    return row;
+  }));
+  if (horizons.length) {
+    const factor = horizons[0].speed_factor;
+    $('#ahead-note').textContent = `Made ${Math.round(s.forecast.age_s)} s ago. ` + (factor === 1
+      ? "Uses the model's own speed: the fire's real speed isn't measured yet."
+      : `Speed corrected ${factor.toFixed(1)}× from how fast the fire was seen to move.`);
+  } else {
+    $('#ahead-note').textContent = !fires ? 'Starts once a fire is on the map.'
+      : w && !w.spread_supported ? 'The fuel is too damp for the fire to spread.' : 'Working out the first forecast.';
+  }
+
+  const r = s.range_check;
+  if (r.pixel) {
+    if (r.stereo_m === null) $('#range').textContent = 'No distance could be measured there. Try a spot with more texture.';
+    else {
+      const big = Object.assign(document.createElement('span'), { className: 'big', textContent: `${r.stereo_m.toFixed(1)} m` });
+      const rest = r.true_m === null ? 'measured by the two cameras'
+        : `measured, ${r.true_m.toFixed(1)} m in the simulator: ${Math.abs(r.stereo_m - r.true_m).toFixed(1)} m off`;
+      $('#range').replaceChildren(big, document.createElement('br'), rest);
+    }
+  }
+  $('#errors').hidden = r.errors_m.length < 2;
+  $('#range-note').hidden = !r.count;
+  if (r.count) $('#range-note').textContent = `Typically ${r.median_error_m.toFixed(1)} m off (median of ${r.count} ${r.count === 1 ? 'click' : 'clicks'}).`;
+  if (before?.range_check.count !== r.count) {
+    const worst = Math.max(...r.errors_m, 0.1);
+    $('#errors').replaceChildren(...r.errors_m.map(e => {
+      const bar = document.createElement('span');
+      bar.style.height = `${100 * e / worst}%`;
+      bar.title = `${e.toFixed(1)} m off`;
+      return bar;
+    }));
+  }
+  $('[data-tap=c]').disabled = !r.ground_xy;
+  if (before && s.saved_points.length > before.saved_points.length) toast(`Point ${s.saved_points.length} saved`);
+  if (before && s.pictures_saved > before.pictures_saved) toast('Pictures saved in captured_images');
+  drawCamera();
+  drawMap();
+}
+
+// ---------------------------------------------------------------- drawing
+
+function prepare(canvas) {
+  const ratio = devicePixelRatio || 1, box = canvas.getBoundingClientRect();
+  const width = Math.round(box.width * ratio), height = Math.round(box.height * ratio);
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+  const g = canvas.getContext('2d');
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  return { g, width: box.width, height: box.height };
+}
+
+function label(g, text, x, y, dot, bounds) {
+  g.font = '600 12px "Segoe UI", system-ui, sans-serif';
+  const width = g.measureText(text).width + (dot ? 26 : 14);
+  if (bounds) {
+    x = Math.max(4, Math.min(x, bounds.width - width - 4));
+    y = Math.max(4, Math.min(y, bounds.height - 26));
+  }
+  g.fillStyle = 'rgb(251 252 250 / .95)';
+  g.beginPath(); g.roundRect(x, y, width, 22, 5); g.fill();
+  if (dot) { g.fillStyle = dot; g.beginPath(); g.arc(x + 11, y + 11, 4.5, 0, 7); g.fill(); }
+  g.fillStyle = '#18211b'; g.textBaseline = 'middle';
+  g.fillText(text, x + (dot ? 20 : 7), y + 11.5);
+}
+
+const shot = $('#shot canvas');
+function drawCamera() {
+  if (!state) return;
+  const { width: w, height: h } = state.camera, room = $('#camera').getBoundingClientRect();
+  const scale = Math.min(room.width / w, room.height / h);
+  $('#shot').style.width = `${w * scale}px`;
+  $('#shot').style.height = `${h * scale}px`;
+  const { g, width, height } = prepare(shot);
+  if (picture) g.drawImage(picture, 0, 0, width, height);
+  const visible = { width, height }, px = v => v * scale, py = px;
+  for (const d of state.detections) {
+    const color = /fire/i.test(d.class_name) ? COLOR.fire : COLOR.dry;
+    const box = [px(d.x1), py(d.y1), (d.x2 - d.x1) * scale, (d.y2 - d.y1) * scale];
+    g.lineWidth = 4; g.strokeStyle = 'rgb(0 0 0 / .45)'; g.strokeRect(...box);
+    g.lineWidth = 2; g.strokeStyle = color; g.strokeRect(...box);
+  }
+  for (const d of state.detections) {
+    const name = d.class_name.charAt(0).toUpperCase() + d.class_name.slice(1);
+    const range = d.range_m === null || width < 220 ? '' : `, ${d.range_m.toFixed(0)} m away`;
+    label(g, `${name} ${Math.round(d.conf * 100)} %${range}`, px(d.x1), py(d.y1) - 28,
+      /fire/i.test(d.class_name) ? COLOR.fire : COLOR.dry, visible);
+  }
+  const r = state.range_check;
+  if (r.pixel) {
+    const x = px(r.pixel[0]), y = py(r.pixel[1]);
+    for (const [size, color] of [[4, '#18211b'], [2, '#fff']]) {
+      g.lineWidth = size; g.strokeStyle = color;
+      g.beginPath(); g.arc(x, y, 7, 0, 7); g.stroke();
+    }
+    if (r.stereo_m !== null) label(g, `${r.stereo_m.toFixed(1)} m`, x + 14, y - 11, null, visible);
+  }
+}
+$('#shot').addEventListener('click', e => {
+  const box = shot.getBoundingClientRect();
+  send({ click: [(e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height] });
+});
+
+const map = $('#map canvas');
+const view = { x: 0, y: 0, width_m: 600, follow: true };
+const photo = Array.from({ length: PHOTO_TILES ** 2 }, () => null);
+const layers = Object.fromEntries([...document.querySelectorAll('[data-layer]')].map(i => [i.dataset.layer, i.checked]));
+
+function photoTile(row, col) {
+  const i = row * PHOTO_TILES + col;
+  if (!photo[i]) {
+    photo[i] = new Image();
+    photo[i].onload = drawMap;
+    photo[i].src = `/map_photo_${row}_${col}.jpg`;
+  }
+  return photo[i].complete && photo[i].naturalWidth ? photo[i] : null;
+}
+
+function drawMap() {
+  if (!state) return;
+  const { g, width, height } = prepare(map), half = state.map_half_size_m;
+  if (view.follow) [view.x, view.y] = state.drone.target_xy.map((t, i) => (t + state.drone.xy[i]) / 2);
+  view.width_m = Math.max(NARROWEST_M, Math.min(view.width_m, 2 * half, 2 * half * width / height));
+  const scale = width / view.width_m;
+  // Never show ground that isn't on the photo.
+  const roomX = half - width / scale / 2, roomY = half - height / scale / 2;
+  view.x = Math.max(-roomX, Math.min(roomX, view.x));
+  view.y = Math.max(-roomY, Math.min(roomY, view.y));
+  const X = x => (x - view.x) * scale + width / 2, Y = y => height / 2 - (y - view.y) * scale;
+
+  g.fillStyle = '#26352b'; g.fillRect(0, 0, width, height);
+  g.imageSmoothingQuality = 'high';
+  const side = 2 * half / PHOTO_TILES;
+  for (let row = 0; row < PHOTO_TILES; row++) for (let col = 0; col < PHOTO_TILES; col++) {
+    const x0 = Math.floor(X(col * side - half)), y0 = Math.floor(Y(half - row * side));
+    const x1 = Math.floor(X((col + 1) * side - half)), y1 = Math.floor(Y(half - (row + 1) * side));
+    if (x1 < 0 || y1 < 0 || x0 > width || y0 > height) continue;
+    const tile = photoTile(row, col);
+    if (tile) g.drawImage(tile, x0, y0, x1 - x0 + 1, y1 - y0 + 1);  // overlap, or scaled screens show a seam
+  }
+
+  const trace = rings => {
+    g.beginPath();
+    for (const ring of rings) { ring.forEach(([x, y], i) => g[i ? 'lineTo' : 'moveTo'](X(x), Y(y))); g.closePath(); }
+  };
+  const area = (rings, { fill, line, size = 2, dash = [] }) => {
+    if (!rings.length) return;
+    trace(rings);
+    g.lineJoin = 'round';
+    if (fill) { g.fillStyle = fill; g.fill('nonzero'); }
+    g.setLineDash(dash);
+    g.lineWidth = size + 2; g.strokeStyle = 'rgb(0 0 0 / .45)'; g.stroke();
+    g.lineWidth = size; g.strokeStyle = line; g.stroke();
+    g.setLineDash([]);
+  };
+
+  if (layers.view && state.drone.view.length) {
+    trace([state.drone.view]);
+    g.fillStyle = 'rgb(26 115 232 / .16)'; g.fill();
+    g.lineWidth = 1.5; g.strokeStyle = 'rgb(150 196 255 / .95)'; g.stroke();
+  }
+  if (layers.dry) area(state.dry.map(d => d.outline), { fill: 'rgb(201 162 116 / .4)', line: '#e2c090', size: 1.5 });
+  const horizons = layers.ahead && state.fires.length ? [...state.forecast.horizons].reverse() : [];
+  horizons.forEach((h, i) => area(h.outlines, { fill: 'rgb(255 223 61 / .14)', line: COLOR.ahead, size: 1.5 + i * 0.5 }));
+  if (layers.fire) {
+    area(state.fires.map(f => f.outline), { fill: 'rgb(255 74 28 / .45)', line: COLOR.fire, size: 2.5 });
+  }
+  if (layers.truth) area(state.true_outlines, { line: '#fff', size: 2, dash: [7, 5] });
+
+  // Each forecast is named where it reaches furthest downwind.
+  const downwind = downwindOf(state);
+  const taken = [];
+  for (const h of horizons) {
+    const points = h.outlines.flat();
+    if (!points.length) continue;
+    const tip = points.reduce((a, p) => p[0] * downwind[0] + p[1] * downwind[1] > a[0] * downwind[0] + a[1] * downwind[1] ? p : a);
+    const spot = [X(tip[0]) + 6, Y(tip[1]) - 11];
+    if (spot[0] < 0 || spot[0] > width - 60 || spot[1] < 0 || spot[1] > height - 30) continue;
+    if (taken.some(t => Math.abs(t[0] - spot[0]) < 64 && Math.abs(t[1] - spot[1]) < 24)) continue;
+    taken.push(spot);
+    label(g, `+${minutes(h.minutes)}`, ...spot);
+  }
+
+  const pin = ([x, y], color, text) => {
+    g.beginPath(); g.arc(X(x), Y(y), 6, 0, 7);
+    g.fillStyle = color; g.fill(); g.lineWidth = 2; g.strokeStyle = '#fff'; g.stroke();
+    if (text) label(g, text, X(x) + 10, Y(y) - 11);
+  };
+  state.saved_points.forEach((p, i) => pin(p, '#18211b', `Point ${i + 1}`));
+  if (state.range_check.ground_xy) pin(state.range_check.ground_xy, '#fff');
+
+  const [dx, dy] = state.drone.xy, [tx, ty] = state.drone.target_xy;
+  g.save();
+  g.translate(X(dx), Y(dy)); g.rotate(Math.atan2(tx - dx, ty - dy));
+  g.beginPath(); g.moveTo(0, -22); g.lineTo(8, -9); g.lineTo(-8, -9); g.closePath();
+  g.fillStyle = COLOR.drone; g.strokeStyle = '#fff'; g.lineWidth = 2; g.stroke(); g.fill();
+  g.beginPath(); g.arc(0, 0, 10, 0, 7); g.fill(); g.stroke();
+  g.restore();
+
+  if ($('#map').parentElement.id === 'stage') scaleBar(g, scale, height);
+}
+
+function scaleBar(g, scale, height) {
+  const longest = 130 / scale, step = 10 ** Math.floor(Math.log10(longest));
+  const metres = [5, 2, 1].map(k => k * step).find(m => m <= longest);
+  const x = 14, y = height - 14, end = x + metres * scale;
+  for (const [size, color] of [[5, 'rgb(0 0 0 / .55)'], [2, '#fff']]) {
+    g.lineWidth = size; g.strokeStyle = color;
+    g.beginPath(); g.moveTo(x, y - 6); g.lineTo(x, y); g.lineTo(end, y); g.lineTo(end, y - 6); g.stroke();
+  }
+  label(g, metres >= 1000 ? `${metres / 1000} km` : `${metres} m`, end + 8, y - 17);
+  label(g, 'North ↑', end + 68, y - 17);
+}
+
+// ---------------------------------------------------------------- moving the map
+
+function setFollow(on) {
+  view.follow = on;
+  $('#follow').setAttribute('aria-pressed', on);
+  drawMap();
+}
+function zoom(factor, at) {
+  const box = map.getBoundingClientRect(), old = view.width_m / box.width;
+  view.width_m *= factor;
+  if (at && !view.follow && state) {
+    view.width_m = Math.max(NARROWEST_M, Math.min(view.width_m, 2 * state.map_half_size_m));
+    const change = old - view.width_m / box.width;
+    view.x += (at.clientX - box.left - box.width / 2) * change;
+    view.y -= (at.clientY - box.top - box.height / 2) * change;
+  }
+  drawMap();
+}
+$('#follow').addEventListener('click', () => setFollow(!view.follow));
+$('#whole').addEventListener('click', () => {
+  if (!state) return;
+  const points = [state.drone.xy, ...state.fires.flatMap(f => f.outline), ...state.forecast.horizons.flatMap(h => h.outlines.flat())];
+  const [xs, ys] = [0, 1].map(i => points.map(p => p[i]));
+  const box = map.getBoundingClientRect(), across = Math.max(...xs) - Math.min(...xs), up = Math.max(...ys) - Math.min(...ys);
+  // Room for the panels around the edge and the names of the forecasts.
+  view.width_m = Math.max(across * 1.35, up * 1.25 * box.width / box.height, 200);
+  view.x = (Math.max(...xs) + Math.min(...xs)) / 2;
+  view.y = (Math.max(...ys) + Math.min(...ys)) / 2;
+  setFollow(false);
+});
+$('#in').addEventListener('click', () => zoom(0.66));
+$('#out').addEventListener('click', () => zoom(1.5));
+map.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * 0.0015), e); }, { passive: false });
+let drag = null;
+map.addEventListener('pointerdown', e => { map.setPointerCapture(e.pointerId); drag = [e.clientX, e.clientY]; });
+map.addEventListener('pointermove', e => {
+  const box = map.getBoundingClientRect(), metres = view.width_m / box.width;
+  if (drag) {
+    if (view.follow && Math.hypot(e.clientX - drag[0], e.clientY - drag[1]) < 5) return;
+    if (view.follow) setFollow(false);
+    map.classList.add('dragging');
+    view.x -= (e.clientX - drag[0]) * metres;
+    view.y += (e.clientY - drag[1]) * metres;
+    drag = [e.clientX, e.clientY];
+    drawMap();
+  }
+  if (!state) return;
+  const x = view.x + (e.clientX - box.left - box.width / 2) * metres;
+  const y = view.y - (e.clientY - box.top - box.height / 2) * metres;
+  const { lat, lon } = state.origin, degree = 111111;
+  $('#place').textContent = `${(lat + y / degree).toFixed(5)}° N, ${(lon + x / (degree * Math.cos(lat * Math.PI / 180))).toFixed(5)}° E`;
+  $('#place').hidden = false;
+});
+for (const end of ['pointerup', 'pointercancel']) map.addEventListener(end, () => { drag = null; map.classList.remove('dragging'); });
+map.addEventListener('pointerleave', () => { $('#place').hidden = true; });
+for (const input of document.querySelectorAll('[data-layer]')) {
+  input.addEventListener('change', () => { layers[input.dataset.layer] = input.checked; drawMap(); });
+}
+
+function swap() {
+  const large = $('#stage > .picture'), small = $('#small > .picture');
+  $('#stage').prepend(small);
+  $('#small').prepend(large);
+  $('#swap').textContent = large.id === 'camera' ? 'Enlarge camera' : 'Enlarge map';
+  drawCamera();
+  drawMap();
+}
+$('#swap').addEventListener('click', swap);
+new ResizeObserver(() => { drawCamera(); drawMap(); }).observe($('#stage'));
+new ResizeObserver(() => { drawCamera(); drawMap(); }).observe($('#small'));
+listen();
+</script>
+</body>
+</html>

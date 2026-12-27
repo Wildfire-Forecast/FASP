@@ -191,7 +191,22 @@ float2 fine = metres / 3.5;
 float2 middle = float2(0.799 * metres.x - 0.602 * metres.y, 0.602 * metres.x + 0.799 * metres.y) / 24.5;
 float2 wide = float2(0.326 * metres.x - 0.946 * metres.y, 0.946 * metres.x + 0.326 * metres.y) / 175;
 float a = saturate((Depth - 1500) / 6000), b = saturate((Depth - 10000) / 30000);
-float3 c = w.r * LITTER + w.g * GRASS + w.b * SOIL;
+// Dry grass grows in clumps, paler where it is thick, with darker ground in between: noise at four sizes.
+float pixel = max(length(ddx(metres)), length(ddy(metres)));
+float clumps = 0;
+const float4 sizes = float4(0.55, 1.7, 6, 28), longer = float4(1, 1.6, 2, 1.5), share = float4(0.26, 0.28, 0.22, 0.24);
+for (int i = 0; i < 4; i++) {
+    float2 p = float2(0.94 * metres.x + 0.34 * metres.y, 0.94 * metres.y - 0.34 * metres.x) / (sizes[i] * float2(longer[i], 1));
+    float2 cell = floor(p), f = smoothstep(0, 1, frac(p));
+    float4 x = fmod(abs(cell.x + float4(0, 1, 0, 1)), 289), y = fmod(abs(cell.y + float4(0, 0, 1, 1)), 289);
+    float4 corners = frac(sin(x * 12.9898 + y * 78.233) * 43758.5453);
+    float noise = lerp(lerp(corners.x, corners.y, f.x), lerp(corners.z, corners.w, f.x), f.y);
+    clumps += share[i] * lerp(noise, 0.5, saturate(pixel / (0.6 * sizes[i])));
+}
+// Close up the picture shows the stalks. Enlarged, its dead leaves would look giant, so use its average colour there.
+float3 field = lerp(Texture2DSample(Grass, GrassSampler, fine).rgb, float3(0.446, 0.293, 0.105), a)
+    * lerp(float3(0.54, 0.53, 0.56), float3(1.16, 1.05, 1.02), smoothstep(0.30, 0.70, clumps));
+float3 c = w.r * LITTER + w.g * field + w.b * SOIL;
 float patch = Texture2DSample(Soil, SoilSampler, metres.yx / 150).g;
 c *= lerp(0.75, 1.25, saturate((patch - 0.15) * 3));
 // How far inside the edge of a dirt track and of a paved road this is, in metres. Worn edges aren't straight.
@@ -200,7 +215,7 @@ float track = saturate(inside.x / 0.6 + 0.5) * (1 - 0.55 * saturate((inside.x - 
 c = lerp(c, SOIL * 1.15, track);
 return lerp(c, Texture2DSample(Paved, PavedSampler, metres / 6).rgb * 0.75, saturate(inside.y / 0.25 + 0.5));
 """.replace("HALF", f"{half_size_m:.1f}").replace("RANGE", f"{2 * road_edge_range_m:.1f}")
-    for name in ("Litter", "Grass", "Soil"):
+    for name in ("Litter", "Soil"):
         fine, middle, wide = (f"Texture2DSample({name}, {name}Sampler, {uv}).rgb" for uv in ("fine", "middle", "wide"))
         near = near.replace(name.upper(), f"lerp(lerp({fine}, {middle}, a), {wide}, b)")
     m.code("MP_BASE_COLOR", 3, near, UV=m.uv(0), Depth=m.node(unreal.MaterialExpressionPixelDepth), Weights=m.texture(textures["ground_weights"]),

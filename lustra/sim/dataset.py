@@ -32,7 +32,7 @@ import numpy as np
 
 from ..accuracy.ground_truth import FireSpawnSpec
 from ..config import get_project_paths
-from ..world.fires import IGNITION_RADIUS_M, BurningScene, Fires, ScorchBlock, FlameBlock, Wind
+from ..world.fires import IGNITION_RADIUS_M, BurningScene, Fires, FlameBlock, ScorchBlock, Wind
 from ..world.layout import FLAME_LINE_M
 from ..world.models import FLAME_MODELS
 from ..world.terrain import FOREST, GRASS, ORIGIN_LAT, SHRUB, Terrain, load_izmir

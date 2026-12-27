@@ -19,6 +19,8 @@ from lustra.sim.config import airsim_settings
 from lustra.vision.camera import get_parallel_stereo_views
 from lustra.vision.stereo import StereoProcessor
 from lustra.sim.fire_mask import fire_ids
+from lustra.sim.labels import FUELS, Labeller, scorch
+from lustra.sim.smoke_mask import visible_smoke
 from lustra.world.fires import BurningScene, Fires, FlameBlock, Wind, slope_factor
 from lustra.world.glb import build_glb
 from lustra.world.layout import FLAME_FRAMES
@@ -115,6 +117,38 @@ def test_the_labels_show_the_flames_of_that_moment(sim):
     now, loop_s = label(100.0), FLAME_FRAMES / flame_frames_per_s(10.0)
     changed = [(label(100.0 + s) ^ now).sum() / now.sum() for s in (0.01, 1.0, loop_s)]
     assert changed[0] < 0.1 < changed[1] and changed[2] < 0.02
+
+
+def test_label_layers_say_what_is_there():
+    ground = load_izmir()
+    labeller = Labeller(ground)
+    plants = place_plants(ground)
+    for name, height_m, expected in (("PineTall0", 4.0, ("pine", False)), ("Shrub1", 0.8, ("shrub", False)),
+                                     ("DryBush", 0.4, ("shrub", True))):
+        points = plants[f"SM_Lustra{name}"].positions[::500] + [0, 0, height_m]
+        fuel, dry = labeller.surface(points)
+        assert (fuel == FUELS.index(expected[0])).mean() > 0.75, name
+        assert (dry == expected[1]).mean() > 0.75, name
+    x, y = np.random.default_rng(0).uniform(-2000, 2000, (2, 5000))
+    fuel, dry = labeller.surface(np.column_stack([x, y, ground.height(x, y)]))
+    assert (dry == (ground.cover_at(x, y) == GRASS)).all()
+    assert ((fuel == FUELS.index("litter")) == (ground.cover_at(x, y) == FOREST)).all()
+
+    burnt = scorch([(8.0, 8.0, 0.0)], np.array([[8.0, 8, 0], [15.0, 8, 0], [30.0, 8, 0], [-3.0, 8, 0]]))
+    assert burnt[0] > 0.85 and burnt[1] > 0.3 and (burnt[2:] == 0).all()
+
+
+def test_smoke_drifts_with_the_wind_and_hides_behind_things():
+    eye, target = np.array([0.0, -150.0, 60.0]), np.array([0.0, 0.0, 40.0])
+    far, no_flames = np.full((320, 320), 400.0, np.float32), np.full((320, 320), np.inf, np.float32)
+
+    def seen(depth, toward_rad):
+        return visible_smoke([(0.0, 0.0, 0.0)], depth, no_flames, eye, target, UP, 277.0, 100.0, toward_rad)[0]
+
+    east, west = seen(far, 0.0), seen(far, np.pi)
+    columns = np.arange(320) - 159.5
+    assert (east.sum(axis=0) * columns).sum() > 0 > (west.sum(axis=0) * columns).sum()
+    assert east.max() > 0.3 and seen(np.full_like(far, 20.0), 0.0).max() < 0.01
 
 
 def test_images_are_bgr_and_sky_has_no_depth(sim):

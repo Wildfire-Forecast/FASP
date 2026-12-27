@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -128,6 +128,13 @@ def plant_height_m(name: str) -> float:
     return float(_scan(name)["height_m"])
 
 
+def plant_size_m(name: str) -> Tuple[float, float]:
+    """Radius and height of a plant, rock or log."""
+    scan = _scan(name)
+    points = scan["cards0" if "cards0" in scan else "positions"].reshape(-1, 3)
+    return float(np.hypot(points[:, 0], points[:, 1]).max()), float(points[:, 2].max())
+
+
 def plant(name: str, level: int) -> List[Mesh]:
     """A scanned plant as cards with pictures of its twigs, and a trunk. Level 0 is the most detailed of three."""
     scan = _scan(name)
@@ -234,14 +241,21 @@ def flames(model_height_m: float) -> List[Mesh]:
     return [mesh]
 
 
-def smoke() -> List[Mesh]:
-    """Puffs that its material sends up and downwind (east) in a loop."""
+def smoke_puffs() -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Start (east, north, up), start of the loop (0 to 1) and picture (0 to 15) of a block's puffs."""
     rng = np.random.default_rng(9)
     n = 14
     reach = SMOKE_BLOCK_M * 0.35
     centers = np.column_stack([rng.uniform(-reach, reach, n), rng.uniform(-reach, reach, n), np.zeros(n)])
     phases = (np.arange(n) + rng.uniform(0, 0.6, n)) / n
-    return [_pictures(centers, np.ones(n), np.ones(n), np.full(n, -0.5), np.column_stack([phases, rng.random(n)]), "Smoke")]
+    return centers, phases, np.floor(rng.random(n) * 15.99).astype(int)
+
+
+def smoke() -> List[Mesh]:
+    """Puffs that its material sends up and downwind (east) in a loop."""
+    centers, phases, pictures = smoke_puffs()
+    n = len(centers)
+    return [_pictures(centers, np.ones(n), np.ones(n), np.full(n, -0.5), np.column_stack([phases, (pictures + 0.5) / 15.99]), "Smoke")]
 
 
 # --- Clock ------------------------------------------------------------------

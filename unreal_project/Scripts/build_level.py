@@ -23,7 +23,6 @@ LEVEL_PATH = f"{CONTENT_DIR}/LustraWorld"
 RESULT_FILE = os.path.join(SAVED_DIR, "lustra_build_result.txt")
 
 # Fire and smoke, in centimetres and seconds
-SMOKE_LIFE_S = 26.0
 FLAME_BRIGHTNESS = 3.0
 # Beyond these distances plants aren't drawn.
 PLANT_RANGE_CM = {
@@ -236,12 +235,12 @@ return (right - Along) * Offset.x * 100;""", ToCamera=m.to_camera(), Along=m.axi
     return m.finish()
 
 
-def smoke_material(texture):
+def smoke_material(texture, life_s):
     """Puffs that rise, drift downwind (the model's Unreal y), grow and fade, over and over."""
     m = MaterialBuilder("Smoke").set(
         blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT, shading_model=unreal.MaterialShadingModel.MSM_UNLIT, two_sided=True)
     picture, uv, extra, time = m.texture(texture), m.uv(0), m.uv(2), m.node(unreal.MaterialExpressionTime)
-    age = f"float age = frac(Time / {SMOKE_LIFE_S} + Extra.x);"
+    age = f"float age = frac(Time / {life_s} + Extra.x);"
     cell = "float Cell = floor(Extra.y * 15.99);" + CELL.format(n=4)
     m.code("MP_EMISSIVE_COLOR", 3, age + cell + "return Texture2DSample(Tex, TexSampler, uv).rgb * lerp(0.55, 1.1, age);",
            Tex=picture, UV=uv, Extra=extra, Time=time)
@@ -354,7 +353,7 @@ def make_materials(level, textures):
         **{name: make(name, picture(name)) for name, make in scans.items()},
         "PineBark": solid_material("PineBark", picture("PineBark")),
         "Flame": flame_material(picture("Flame"), level["flame_frames"], level["flame_columns"], level["flame_variants"], level["flame_frame_px"]),
-        "Smoke": smoke_material(picture("Smoke")),
+        "Smoke": smoke_material(picture("Smoke"), level["smoke_life_s"]),
         "Clock": clock_material(level["clock"]),
         "Ground": ground_material(textures, level["half_size_m"]),
         "FarGround": far_ground_material(textures["far_photo"], level["far_half_size_m"]),

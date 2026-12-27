@@ -102,7 +102,7 @@ class Dashboard:
             self._last_visit = time.monotonic()
             self._changed.wait_for(lambda: self._version != after, LONG_POLL_S)
             return json.dumps({"version": self._version, "has_picture": self._version in self._pictures,
-                               **self._state}).encode()
+                               **self._state}, default=np.generic.item).encode()
 
     def picture(self, version: int) -> Optional[bytes]:
         with self._changed:

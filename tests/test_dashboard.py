@@ -29,9 +29,10 @@ def post(dashboard, message, content_type="application/json"):
 
 
 def test_state_comes_with_its_own_picture(dashboard):
-    dashboard.publish({"phase": "running"}, np.zeros((8, 8, 3), np.uint8))
+    dashboard.publish({"phase": "running", "x1": np.int64(3), "conf": np.float32(0.5)}, np.zeros((8, 8, 3), np.uint8))
     state = json.loads(get(dashboard, "state?after=0"))
     assert state["phase"] == "running" and state["has_picture"]
+    assert state["x1"] == 3 and state["conf"] == 0.5  # the detector's numbers are numpy's
     assert get(dashboard, f"camera/{state['version']}.jpg").startswith(b"\xff\xd8")
 
 

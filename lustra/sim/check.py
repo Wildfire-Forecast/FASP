@@ -27,7 +27,7 @@ from ..vision.stereo import StereoProcessor
 from ..world.fires import Fires, Wind
 from ..world.terrain import Terrain, load_izmir
 from . import SimulatorError, StereoCameraConfig, UnrealSim
-from .fire_mask import fire_ids
+from .fire_mask import MIN_OPACITY, visible_flames
 from .labels import FUELS, Labeller, Labels
 
 MIN_FIRE_PIXELS = 200
@@ -91,13 +91,18 @@ def best_moment(sim: UnrealSim, frame, burning) -> str:
         return "NO CLOCK in the depth image"
     depth = np.minimum(frame.left_depth_m, sim.camera.max_depth_m)
 
-    def fit(time_s):
-        return overlap(fire_ids(sim.shown.flames.values(), depth, frame.left_eye, frame.left_target, frame.up, sim.camera.focal_px, time_s) >= 0, burning)
+    def opacity(time_s):
+        return visible_flames(sim.shown.flames.values(), depth, frame.left_eye, frame.left_target, frame.up,
+                              sim.camera.focal_px, time_s)[0]
 
-    shifts = np.arange(-10, 11) * 0.04
-    fits = [fit(frame.time_s + s) for s in shifts]
-    return (f"overlap {fit(frame.time_s):.0%} at the clock's time, {fit(None):.0%} with average shapes, "
-            f"best {max(fits):.0%} at {shifts[int(np.argmax(fits))]:+.2f} s")
+    now, average = opacity(frame.time_s), opacity(None)
+    cuts = (0.05, 0.1, 0.15, 0.2, 0.3)
+    fits, average_fits = ([overlap(o >= c, burning) for c in cuts] for o in (now, average))
+    shifts = np.arange(-5, 6) * 0.04
+    moments = [overlap(opacity(frame.time_s + s) >= MIN_OPACITY, burning) for s in shifts]
+    return (f"overlap with the picture {overlap(now >= MIN_OPACITY, burning):.0%}, best {max(moments):.0%} at {shifts[int(np.argmax(moments))]:+.2f} s; "
+            f"by least opacity " + ", ".join(f"{c}: {a:.0%}" for c, a in zip(cuts, fits))
+            + "; with average shapes " + ", ".join(f"{a:.0%}" for a in average_fits))
 
 
 FUEL_BGR = np.array([(0, 0, 0), (90, 220, 230), (60, 160, 60), (30, 80, 20), (40, 70, 130), (150, 170, 200)], np.uint8)

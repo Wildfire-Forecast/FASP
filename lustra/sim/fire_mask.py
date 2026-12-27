@@ -25,7 +25,8 @@ from ..world.layout import FLAME_BLOCK_M, FLAME_COLUMNS, FLAME_FRAMES, FLAME_VAR
 from ..world.models import TEXTURE_DIR, FlameCard, flame_cards, flame_frames_per_s, flame_model, flame_model_height_m
 
 # A pixel counts as flame where the flames in front of the trees and the ground are together this opaque.
-MIN_OPACITY = 0.35
+# Flames glow, so even thin ones look like fire.
+MIN_OPACITY = 0.15
 _NEAR_M = 0.5
 _HALF_ON = np.array([[1, 0, 0.5], [0, 1, 0.5], [0, 0, 1]])
 _HALF_BACK = np.array([[1, 0, -0.5], [0, 1, -0.5], [0, 0, 1]])

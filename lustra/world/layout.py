@@ -4,8 +4,10 @@
 FLAME_BLOCK_M = 8.0
 SMOKE_BLOCK_M = 32.0
 SCORCH_BLOCK_M = 16.0
-# Blocks with flames at least this high use the model with fewer, larger flames.
-TALL_FLAME_MIN_HEIGHT_M = 6.0
+# There is a model for each of these flame heights, stretched a little to fit heights in between.
+FLAME_HEIGHTS_M = (1.5, 2.5, 4.0, 6.5, 10.0, 15.0, 22.0, 32.0)
+# flame.png: this many different flames, each a loop of FLAME_FRAMES pictures, FLAME_COLUMNS to a row.
+FLAME_VARIANTS, FLAME_FRAMES, FLAME_COLUMNS = 4, 64, 32
 # Kept free of trees: Lustra measures the ground height here.
 CLEARING_RADIUS_M = 10.0
 # The level is built with this seed.

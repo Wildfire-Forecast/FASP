@@ -35,7 +35,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
-from .layout import FLAME_BLOCK_M, SCORCH_BLOCK_M, SMOKE_BLOCK_M, TALL_FLAME_MIN_HEIGHT_M
+from .layout import FLAME_BLOCK_M, SCORCH_BLOCK_M, SMOKE_BLOCK_M
 from .terrain import BARE, BUILT, FOREST, GRASS, SHRUB, Terrain
 
 XY = Tuple[float, float]
@@ -85,10 +85,6 @@ class FlameBlock:
     position: Tuple[float, float, float]
     yaw_rad: float
     height_m: float
-
-    @property
-    def is_tall(self) -> bool:
-        return self.height_m >= TALL_FLAME_MIN_HEIGHT_M
 
 
 @dataclass(frozen=True)

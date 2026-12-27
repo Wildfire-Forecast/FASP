@@ -13,6 +13,7 @@ import numpy as np
 
 from ..vision.camera import get_parallel_stereo_views
 from ..world.fires import BurningScene, FlameBlock, Wind
+from ..world.models import flame_model, flame_model_height_m
 from .config import LEFT_CAMERA, RIGHT_CAMERA, VEHICLE_NAME, StereoCameraConfig
 from .fire_mask import fire_ids
 from .frames import enu_to_ned, look_at_quaternion, yaw_quaternion
@@ -99,8 +100,9 @@ class UnrealSim:
             if time.monotonic() > deadline:
                 return
             if ("flames", cell) not in self._spawned:
-                asset = "SM_LustraFlameTall" if block.is_tall else "SM_LustraFlameLow"
-                self._spawn("flames", cell, asset, block.position, block.yaw_rad, (1.0, 1.0, block.height_m))
+                asset = flame_model(block.height_m)
+                stretch = block.height_m / flame_model_height_m(asset)
+                self._spawn("flames", cell, asset, block.position, block.yaw_rad, (1.0, 1.0, stretch))
                 self._flames[cell] = block
         for kind, asset, yaw_rad, scale in (
             ("smoke", "SM_LustraSmoke", self.wind_toward_rad, (1.0, lean, 1.0)),

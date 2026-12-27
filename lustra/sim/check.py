@@ -27,6 +27,7 @@ from ..vision.stereo import StereoProcessor
 from ..world.fires import Fires, Wind
 from ..world.terrain import Terrain, load_izmir
 from . import SimulatorError, StereoCameraConfig, UnrealSim
+from .fire_mask import fire_ids
 
 MIN_FIRE_PIXELS = 200
 VIEW_DISTANCES_M = (60.0, 100.0, 150.0)
@@ -77,6 +78,26 @@ def check_ground(sim: UnrealSim, terrain: Terrain, output_dir: str) -> bool:
         views.append(np.vstack([frame.left_bgr, across.left_bgr]))
     cv2.imwrite(os.path.join(output_dir, "ground.jpg"), np.hstack(views))
     return all_ok
+
+
+def overlap(a: np.ndarray, b: np.ndarray) -> float:
+    return float((a & b).sum()) / max(int((a | b).sum()), 1)
+
+
+def best_moment(sim: UnrealSim, frame, eye, target, burning) -> str:
+    """Whether the flames in the picture are those of the clock's time, or of a moment before or after."""
+    if frame.time_s is None:
+        return "NO CLOCK in the depth image"
+    left_eye, _, left_target, _ = get_parallel_stereo_views(eye, target, WORLD_UP, sim.camera.baseline_m)
+    depth = np.minimum(frame.left_depth_m, sim.camera.max_depth_m)
+
+    def fit(time_s):
+        return overlap(fire_ids(sim._flames.values(), depth, left_eye, left_target, WORLD_UP, sim.camera.focal_px, time_s) >= 0, burning)
+
+    shifts = np.arange(-10, 11) * 0.04
+    fits = [fit(frame.time_s + s) for s in shifts]
+    return (f"overlap {fit(frame.time_s):.0%} at the clock's time, {fit(None):.0%} with average shapes, "
+            f"best {max(fits):.0%} at {shifts[int(np.argmax(fits))]:+.2f} s")
 
 
 def measure_speed(sim: UnrealSim, terrain: Terrain, fires: Fires, output_dir: str) -> None:
@@ -137,8 +158,7 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
             frame_times.append(time.perf_counter() - started)
 
             labelled, burning = frame.left_fire_ids >= 0, looks_like_flame(frame.left_bgr)
-            # Flames flicker around their average shape.
-            near_label = cv2.dilate(labelled.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+            near_label = cv2.dilate(labelled.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
             stray = float((burning & ~near_label).sum()) / max(int(burning.sum()), 1)
             shown = float((labelled & burning).sum()) / max(int(labelled.sum()), 1)
             _, stereo_depth, _, _, _ = stereo.compute_depth_and_visuals(frame.left_bgr, frame.right_bgr)
@@ -146,11 +166,12 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
             error = error[np.isfinite(error)]
             stereo_text = f"{np.median(error):.1f} m" if error.size else "no match"
             holes = float(np.isinf(frame.left_depth_m[camera.height // 2:]).mean())
-            ok = labelled.sum() >= MIN_FIRE_PIXELS and stray < 0.15 and shown > 0.2 and holes == 0
+            ok = labelled.sum() >= MIN_FIRE_PIXELS and stray < 0.1 and shown > 0.7 and holes == 0 and frame.time_s is not None
             all_ok &= ok
             print(f"{'PASS' if ok else 'FAIL'}  fire from {distance:.0f} m {name}: {int(labelled.sum())} fire pixels, "
                   f"{shown:.0%} of them look like flames, {stray:.0%} of the flames are outside the label, "
                   f"median stereo error {stereo_text}, {holes:.1%} of the ground is missing")
+            print(f"      {best_moment(sim, frame, eye, target, burning)}")
 
             overlay = frame.left_bgr.copy()
             overlay[labelled] = (255, 0, 255)

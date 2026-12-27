@@ -108,11 +108,11 @@ class MaterialBuilder:
         self.link(difference, short, "")
         return short
 
-    def axis(self, x, y, z):
-        """A direction of the model, as it stands in the level."""
+    def axis(self, x, y, z, source="LOCAL"):
+        """A direction of the model as it stands in the level, or of the camera (right, up, forward) for "VIEW"."""
         turned = self.node(
             unreal.MaterialExpressionTransform,
-            transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
+            transform_source_type=getattr(unreal.MaterialVectorCoordTransformSource, f"TRANSFORMSOURCE_{source}"),
             transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD,
         )
         self.link(self.node(unreal.MaterialExpressionConstant3Vector, constant=unreal.LinearColor(x, y, z, 0)), turned, "")
@@ -261,6 +261,30 @@ return (right * Offset.x + upward * Offset.y) * size * 100 - placed + drift;""",
     return m.finish()
 
 
+def clock_material(clock):
+    """Shows the time to lustra.sim.clock, in the depth image only: it knows that by its shape."""
+    m = MaterialBuilder("Clock").set(shading_model=unreal.MaterialShadingModel.MSM_UNLIT, two_sided=True)
+    m.code("MP_EMISSIVE_COLOR", 3, "return float3(0, 0, 0) * UV.x;", UV=m.uv(0))
+    shape = clock["width_px"] / clock["height_px"]
+    m.code("MP_WORLD_POSITION_OFFSET", 3, f"""
+float shape = ViewSize.x / ViewSize.y;
+if (abs(shape - {shape:.5f}) > 0.005) return ToCamera * 0 - Along * Corner.x - float3(0, 0, 1) * Corner.y;
+uint bits = asuint(Time), cell = (uint)round(Cell.x);
+bool is_near = cell == 0;
+if (cell >= 1 && cell <= 32) is_near = ((bits >> (32 - cell)) & 1) != 0;
+if (cell == 33) is_near = (countbits(bits) & 1) != 0;
+float depth = is_near ? {clock["near_m"] * 100} : {clock["far_m"] * 100};
+// Each cell covers the strip and reaches past the edge of the image.
+float2 pixel = float2(lerp(-{clock["strip_px"]}, {clock["strip_px"]} - 0.5, Corner.x), (Cell.x + Corner.y) * {clock["height_px"] / clock["cells"]});
+float2 slope = (pixel - float2({clock["width_px"] / 2}, {clock["height_px"] / 2})) / {clock["focal_px"]};
+return ToCamera + (Forward + Right * slope.x - Up * slope.y) * depth;""",
+           ViewSize=m.node(unreal.MaterialExpressionViewSize), Time=m.node(unreal.MaterialExpressionTime),
+           ToCamera=m.to_camera(unreal.MaterialExpressionWorldPosition), Along=m.axis(1, 0, 0),
+           Right=m.axis(1, 0, 0, "VIEW"), Up=m.axis(0, 1, 0, "VIEW"), Forward=m.axis(0, 0, 1, "VIEW"),
+           Corner=m.uv(1), Cell=m.uv(2))
+    return m.finish()
+
+
 def scorch_blueprint():
     """A decal that blackens the ground and the plants on one block of burnt ground."""
     m = MaterialBuilder("Scorch").set(
@@ -331,6 +355,7 @@ def make_materials(level, textures):
         "PineBark": solid_material("PineBark", picture("PineBark")),
         "Flame": flame_material(picture("Flame"), level["flame_frames"], level["flame_columns"], level["flame_variants"], level["flame_frame_px"]),
         "Smoke": smoke_material(picture("Smoke")),
+        "Clock": clock_material(level["clock"]),
         "Ground": ground_material(textures, level["half_size_m"]),
         "FarGround": far_ground_material(textures["far_photo"], level["far_half_size_m"]),
     }
@@ -374,11 +399,11 @@ def import_meshes(level, made_materials):
             raise RuntimeError(f"{name} has {len(mesh.static_materials)} materials, expected {len(slots)}")
         for index, slot in enumerate(slots):
             mesh.set_material(index, made_materials[slot])
-        if name.startswith(("SM_LustraSmoke", "SM_LustraFlame")):
+        if name.startswith(("SM_LustraSmoke", "SM_LustraFlame", "SM_LustraClock")):
             # Their materials move them, which Unreal doesn't know when it decides what is in view.
-            reach = 9000 if name == "SM_LustraSmoke" else 2500
+            reach = {"SM_LustraSmoke": 9000, "SM_LustraClock": 500000}.get(name, 2500)
             mesh.set_editor_property("positive_bounds_extension", unreal.Vector(reach, reach, reach))
-            mesh.set_editor_property("negative_bounds_extension", unreal.Vector(reach, reach, 100))
+            mesh.set_editor_property("negative_bounds_extension", unreal.Vector(reach, reach, reach if name == "SM_LustraClock" else 100))
         assets.save_loaded_asset(mesh)
         meshes[name] = mesh
     return meshes
@@ -463,6 +488,9 @@ def build_level(level, meshes, scorch):
             actor = actors.spawn_actor_from_object(mesh, unreal.Vector(0, 0, 0))
             actor.set_actor_label(name)
             actor.set_folder_path("Ground")
+    clock = actors.spawn_actor_from_object(meshes["SM_LustraClock"], unreal.Vector(0, 0, 0))
+    clock.set_actor_label("Clock")
+    clock.static_mesh_component.set_editor_property("cast_shadow", False)
     scatter_plants(level, meshes)
 
     def spawn(actor_class, height_cm=0, rotation=unreal.Rotator()):

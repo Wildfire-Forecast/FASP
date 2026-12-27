@@ -3,7 +3,9 @@
 The plugin's segmentation camera leaves out foliage and doesn't see the holes
 in a flame picture, so it can't tell whether a fire is hidden behind trees.
 Here every flame picture is projected into the image and compared with Unreal's
-depth image, which has the trees and the ground in it but not the flames.
+depth image, which has the trees and the ground in it but not the flames. The
+flames are drawn as they were at the moment of the image, which comes from the
+clock in the depth image (see lustra.sim.clock).
 Smoke is ignored: a fire behind thick smoke still counts as visible.
 """
 
@@ -12,7 +14,7 @@ from __future__ import annotations
 import math
 import os
 from functools import lru_cache
-from typing import Iterable
+from typing import Iterable, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -20,37 +22,66 @@ import numpy as np
 from ..vision.geometry import get_camera_basis
 from ..world.fires import FlameBlock
 from ..world.layout import FLAME_BLOCK_M, FLAME_COLUMNS, FLAME_FRAMES, FLAME_VARIANTS
-from ..world.models import TEXTURE_DIR, flame_cards, flame_model, flame_model_height_m
+from ..world.models import TEXTURE_DIR, FlameCard, flame_cards, flame_frames_per_s, flame_model, flame_model_height_m
 
-# A pixel counts as flame where the picture is, on average over its loop, at least this opaque.
-MIN_MEAN_OPACITY = 0.3
+# A pixel counts as flame where the flames in front of the trees and the ground are together this opaque.
+MIN_OPACITY = 0.35
 _NEAR_M = 0.5
+_HALF_ON = np.array([[1, 0, 0.5], [0, 1, 0.5], [0, 0, 1]])
+_HALF_BACK = np.array([[1, 0, -0.5], [0, 1, -0.5], [0, 0, 1]])
 
 
 @lru_cache(maxsize=1)
-def flame_silhouettes() -> np.ndarray:
-    """Mean opacity (0 to 1) of each looping flame, as (variant, mirrored, row, column) with the top row first."""
+def flame_pictures() -> List[np.ndarray]:
+    """Opacity of every picture in flame.png as (variant, frame, row, column), top row first, at 1/1 to 1/8 size."""
     sheet = cv2.imread(os.path.join(TEXTURE_DIR, "flame.png"), cv2.IMREAD_UNCHANGED)
     if sheet is None:
         raise FileNotFoundError(f"Missing {TEXTURE_DIR}/flame.png")
-    rows = FLAME_FRAMES // FLAME_COLUMNS  # that one loop takes up
-    height, width = sheet.shape[0] // (rows * FLAME_VARIANTS), sheet.shape[1] // FLAME_COLUMNS
-    frames = sheet[..., 3].reshape(FLAME_VARIANTS, rows, height, FLAME_COLUMNS, width)
-    mean = (frames.mean(axis=(1, 3)) / 255.0).astype(np.float32)
-    mean = np.stack([cv2.resize(m, (32, 64), interpolation=cv2.INTER_AREA) for m in mean])
-    return np.ascontiguousarray(np.stack([mean, mean[:, :, ::-1]], axis=1))
+    rows = FLAME_VARIANTS * FLAME_FRAMES // FLAME_COLUMNS
+    height, width = sheet.shape[0] // rows, sheet.shape[1] // FLAME_COLUMNS
+    sizes = [(sheet[..., 3].reshape(rows, height, FLAME_COLUMNS, width).swapaxes(1, 2)
+              .reshape(FLAME_VARIANTS, FLAME_FRAMES, height, width))]
+    for _ in range(3):
+        a = sizes[-1].astype(np.uint16)
+        sizes.append(((a[..., ::2, ::2] + a[..., 1::2, ::2] + a[..., ::2, 1::2] + a[..., 1::2, 1::2] + 2) // 4).astype(np.uint8))
+    return [np.ascontiguousarray(a) for a in sizes]
 
 
-def fire_ids(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, target, up, focal_px: float) -> np.ndarray:
-    """Index of the nearest visible fire per pixel, -1 where there is none."""
+@lru_cache(maxsize=1)
+def _average_pictures() -> np.ndarray:
+    return flame_pictures()[2].mean(axis=1, dtype=np.float32) / 255.0
+
+
+def card_opacity(card: FlameCard, model_height_m: float, time_s: Optional[float], height_px: float) -> np.ndarray:
+    """What a flame picture looks like at Unreal's time time_s, or its average over the loop if that isn't known."""
+    if time_s is None:
+        return _average_pictures()[card.variant]
+    # As flame_material in build_level.py does it, in 32 bits like the graphics card.
+    f32 = np.float32
+    per_s = np.modf(f32(card.variant + flame_frames_per_s(model_height_m) / 100))[0] * f32(100)
+    at = np.modf(f32(time_s) * per_s / f32(FLAME_FRAMES) + f32(card.phase))[0] * FLAME_FRAMES
+    first, share = int(at) % FLAME_FRAMES, float(at) % 1.0
+    size = int(np.clip(math.log2(256 / max(height_px, 1.0)), 0, 3))
+    loop = flame_pictures()[size][card.variant]
+    return cv2.addWeighted(loop[first], (1 - share) / 255, loop[(first + 1) % FLAME_FRAMES], share / 255, 0, dtype=cv2.CV_32F)
+
+
+def fire_ids(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, target, up, focal_px: float,
+             time_s: Optional[float] = None) -> np.ndarray:
+    """Index of the visible fire per pixel, -1 where there is none."""
+    opacity, ids = visible_flames(blocks, depth_m, eye, target, up, focal_px, time_s)
+    return np.where(opacity >= MIN_OPACITY, ids, -1)
+
+
+def visible_flames(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, target, up, focal_px: float,
+                   time_s: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """How much the flames cover each pixel (0 to 1), and the index of the fire that covers it most."""
     height, width = depth_m.shape
     eye = np.asarray(eye, dtype=np.float64)
     forward, right, true_up = get_camera_basis(eye, np.asarray(target, dtype=np.float64), np.asarray(up, dtype=np.float64))
     ids = np.full(depth_m.shape, -1, np.int32)
-    nearest = depth_m.astype(np.float32).copy()
-    silhouettes = flame_silhouettes()
-    rows, cols = silhouettes.shape[2:]
-    picture_corners = np.float32([[0, rows], [cols, rows], [cols, 0], [0, 0]])
+    strongest = np.zeros(depth_m.shape, np.float32)
+    see_through = np.ones(depth_m.shape, np.float32)
     slopes = np.array([width / 2, height / 2]) / focal_px
 
     for block in blocks:
@@ -85,8 +116,13 @@ def fire_ids(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, target, up,
                 continue
             in_window = np.float32(np.column_stack([u - left, v - top]))
             window = (end_u - left, end_v - top)
-            warp = cv2.getPerspectiveTransform(picture_corners, in_window)
-            opacity = cv2.warpPerspective(silhouettes[card.variant, int(card.mirrored)], warp, window, flags=cv2.INTER_LINEAR)
+            picture = card_opacity(card, model_height_m, time_s, float(v.max() - v.min()))
+            rows, cols = picture.shape
+            first, last = (cols, 0) if card.mirrored else (0, cols)
+            warp = cv2.getPerspectiveTransform(np.float32([[first, rows], [last, rows], [last, 0], [first, 0]]), in_window)
+            # Corners count from the edge of a pixel, but OpenCV counts from its middle.
+            warp = _HALF_BACK @ warp @ _HALF_ON
+            opacity = cv2.warpPerspective(picture, warp, window, flags=cv2.INTER_LINEAR)
             # Depth of the picture's plane along each pixel's ray.
             us = (np.arange(left, end_u) + 0.5 - width / 2) / focal_px
             vs = (np.arange(top, end_v) + 0.5 - height / 2) / focal_px
@@ -94,7 +130,9 @@ def fire_ids(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, target, up,
             with np.errstate(divide="ignore"):
                 plane_depth = (corners[0] @ toward) / facing
             part = np.s_[top:end_v, left:end_u]
-            shown = (opacity >= MIN_MEAN_OPACITY) & (plane_depth > 0) & (plane_depth < nearest[part])
-            ids[part][shown] = block.fire_index
-            nearest[part][shown] = plane_depth[shown]
-    return ids
+            opacity = np.where((plane_depth > 0) & (plane_depth < depth_m[part]), opacity, 0.0)
+            see_through[part] *= 1.0 - opacity
+            stronger = opacity > strongest[part]
+            ids[part][stronger] = block.fire_index
+            strongest[part][stronger] = opacity[stronger]
+    return 1.0 - see_through, ids

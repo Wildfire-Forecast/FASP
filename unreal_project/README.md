@@ -70,8 +70,12 @@ measures the speed with fires that have burned for up to an hour.
 
 The plugin's segmentation images leave out foliage, so they would call a fire
 visible even when trees hide it. `lustra/sim/fire_mask.py` works out the label from
-the flames' positions and Unreal's depth image instead. Smoke is not taken into
-account: a fire behind thick smoke counts as visible.
+the flames' positions and Unreal's depth image instead. It draws each flame as it
+was at the moment of the picture. That moment comes from a clock in the level, which
+shows only in a strip at the left edge of the depth image and is cut off afterwards
+(`lustra/sim/clock.py`). Smoke is not taken into account: a fire behind thick smoke
+counts as visible. `visible_flames` gives how much the flames cover each pixel; smoke
+could be added the same way.
 
 ## How it fits together
 
@@ -81,6 +85,7 @@ account: a fire behind thick smoke counts as visible.
 | `lustra/sim/frames.py` | Converts between Lustra's and the plugin's axes |
 | `lustra/sim/config.py` | Camera setup, and the plugin's `settings.json` made from it |
 | `lustra/sim/fire_mask.py` | Which pixels show fire |
+| `lustra/sim/clock.py` | Reads Unreal's time from the depth image |
 | `lustra/world/terrain.py` | The ground: heights, cover, ray casting |
 | `lustra/world/plants.py` | Where the trees, shrubs, grass and rocks stand |
 | `lustra/world/models.py` | The models, built in code |

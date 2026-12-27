@@ -10,6 +10,7 @@ mistake in lustra's conversions shows up as a mismatch.
 
 import json
 import re
+import struct
 import sys
 
 import msgpackrpc
@@ -20,6 +21,7 @@ RISE_TO_EAST = 0.15
 MODEL_NAME = r"SM_LustraSmoke|SM_LustraFlame(\d+)cm"
 SKY_DEPTH_M = 65504.0
 SCENE, DEPTH_PLANAR = 0, 1
+TIME_S = 1234.5678
 
 
 def rotation(q):
@@ -79,9 +81,9 @@ class FakeUnreal:
         responses = []
         for request in requests:
             name, image_type = request["camera_name"], request["image_type"]
-            if name not in rendered:
-                rendered[name] = self.render(self.cameras[name])
-            position, images = rendered[name]
+            if (name, image_type) not in rendered:
+                rendered[name, image_type] = self.render(self.cameras[name], image_type)
+            position, images = rendered[name, image_type]
             image = images[image_type]
             # Like the real plugin, whose first image per camera and type is garbage.
             if (name, image_type) not in self.captured:
@@ -98,8 +100,8 @@ class FakeUnreal:
             })
         return responses
 
-    def render(self, camera):
-        capture = camera["CaptureSettings"][0]
+    def render(self, camera, image_type):
+        capture = camera["CaptureSettings"][image_type]
         width, height = capture["Width"], capture["Height"]
         focal = width / 2.0 / np.tan(np.deg2rad(capture["FOV_Degrees"]) / 2.0)
         # Camera axes: x forward, y right, z down.
@@ -133,6 +135,12 @@ class FakeUnreal:
             surface = np.floor((eye + rays * np.where(shown, hit, 0)[..., None] - foot) / 0.2).astype(np.int64) % 512
             shade = self.speckle[surface[..., 0], surface[..., 2]]
             scene = np.where(shown[..., None], np.stack([np.full_like(shade, 250), shade, np.zeros_like(shade)], -1), scene)
+        if image_type == DEPTH_PLANAR:
+            # The level's clock: 35 cells from top to bottom, near for 1 and further away for 0.
+            bits = format(struct.unpack(">I", struct.pack(">f", TIME_S))[0], "032b")
+            cells = "1" + bits + str(bits.count("1") % 2) + "0"
+            for i, cell in enumerate(cells):
+                depth[i * len(depth) // 35:(i + 1) * len(depth) // 35, :8] = 0.4 if cell == "1" else 0.8
         return eye, {SCENE: scene, DEPTH_PLANAR: depth}
 
 

@@ -114,7 +114,7 @@ class Dashboard:
 
         with self._changed:
             if "tapped" in message:
-                self._tapped += [k for k in known(message["tapped"]) if k not in self._tapped]
+                self._tapped += known(message["tapped"])
             if "held" in message:
                 self._held, self._held_at = known(message["held"]), time.monotonic()
             if "click" in message:

@@ -51,6 +51,9 @@ def test_short_taps_count_once_and_held_keys_expire(dashboard, monkeypatch):
     assert dashboard.take_keys() == ["w"]
     time.sleep(0.35)
     assert dashboard.take_keys() == []
+    post(dashboard, {"tapped": ["w"]})
+    post(dashboard, {"tapped": ["w"], "held": []})
+    assert dashboard.take_keys() == ["w", "w"]  # two quick taps are two steps
     post(dashboard, {"tapped": ["c"], "held": []})
     assert dashboard.take_keys() == ["c"] and dashboard.take_keys() == []
 

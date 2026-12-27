@@ -19,12 +19,12 @@ import time
 import cv2
 import numpy as np
 
-from ..accuracy.ground_truth import FIRE_SPAWN_SPECS
+from ..accuracy.ground_truth import FIRE_SPAWN_SPECS, FireSpawnSpec
 from ..config import get_project_paths
 from ..vision.camera import get_parallel_stereo_views
 from ..vision.geometry import get_camera_basis
 from ..vision.stereo import StereoProcessor
-from ..world.fires import Fires, Wind
+from ..world.fires import BurningScene, Fires, Wind
 from ..world.terrain import Terrain, load_izmir
 from . import SimulatorError, StereoCameraConfig, UnrealSim
 from .fire_mask import MIN_OPACITY, visible_flames
@@ -35,6 +35,9 @@ VIEW_DISTANCES_M = (60.0, 100.0, 150.0)
 FIRE_AGE_S = 120.0
 SPEED_TEST_AGES_S = (900.0, 1800.0, 3600.0)
 GROUND_CHECKS_XY = ((0.0, 0.0), (1200.0, -700.0), (-900.0, 300.0), (600.0, 1500.0), (-1500.0, -1500.0))
+# From and to (east, north), and height above the ground
+VILLAGE_VIEWS = (((1400.0, 1220.0), (1480.0, 1330.0), 70.0), ((1480.0, 1300.0), (1481.0, 1300.0), 90.0))
+GRASS_FIRE_XY, GRASS_FIRE_AGE_S = (1010.0, -450.0), 160.0
 WORLD_UP = np.array([0.0, 0.0, 1.0])
 
 
@@ -105,11 +108,11 @@ def best_moment(sim: UnrealSim, frame, burning) -> str:
             + "; with average shapes " + ", ".join(f"{a:.0%}" for a in average_fits))
 
 
-FUEL_BGR = np.array([(0, 0, 0), (90, 220, 230), (60, 160, 60), (30, 80, 20), (40, 70, 130), (150, 170, 200)], np.uint8)
+FUEL_BGR = np.array([(0, 0, 0), (90, 220, 230), (60, 160, 60), (30, 80, 20), (40, 70, 130), (150, 170, 200), (60, 60, 220)], np.uint8)
 
 
 def draw_labels(picture: np.ndarray, labels: Labels) -> np.ndarray:
-    """The picture, then fuel (grass yellow, shrub light green, pine dark green, litter brown, bare grey), dry (orange)
+    """The picture, then fuel (grass yellow, shrub light green, pine dark green, litter brown, bare grey, houses and paved roads red), dry (orange)
     and burnt (blue), and on the right flames (pink) and smoke (white)."""
     ground, fire = picture // 2, picture // 2
     ground[labels.dry] = (0, 140, 255)
@@ -162,6 +165,42 @@ def check_labels(sim: UnrealSim, labeller: Labeller, scene, eyes, target, output
     cv2.imwrite(os.path.join(output_dir, "burnt.jpg"), np.vstack([
         np.hstack([f.left_bgr for f in before]), np.hstack([f.left_bgr for f in burnt]),
         np.hstack([draw_labels(f.left_bgr, l)[2 * len(f.left_bgr):3 * len(f.left_bgr)] for f, l in zip(burnt, burnt_labels)])]))
+    return all_ok
+
+
+def check_places(sim: UnrealSim, labeller: Labeller, terrain: Terrain, output_dir: str) -> bool:
+    """Look at houses and roads, and at a fire that spreads through open grass."""
+    def view(start, end, height_m):
+        return np.array([*start, terrain.height(*end) + height_m]), np.array([*end, terrain.height(*end)])
+
+    all_ok, columns = True, []
+    sim.show(BurningScene({}, {}, {}), time_limit_s=600.0)
+    time.sleep(1.0)
+    for start, end, height_m in VILLAGE_VIEWS:
+        frame = sim.capture(*view(start, end, height_m))
+        labels = sim.label(labeller, frame)
+        columns.append((frame, labels))
+        built = float((labels.fuel == FUELS.index("built")).mean())
+        ok = built > 0.01 and not labels.flames.any()
+        all_ok &= ok
+        print(f"{'PASS' if ok else 'FAIL'}  houses and roads: {built:.0%} of the view, "
+              f"{looks_like_flame(frame.left_bgr).mean():.1%} of it has the colour of flames")
+
+    fires = Fires.spreading([FireSpawnSpec("grass", GRASS_FIRE_XY, 6.0)], terrain, Wind(4.0, 270.0))
+    scene = dataclasses.replace(fires.scene(GRASS_FIRE_AGE_S, GRASS_FIRE_XY, 500.0, 0.0), smoke={})
+    for picture_number, (aside, height_m) in enumerate(((60.0, 40.0), (70.0, 90.0))):
+        sim.show(scene, time_limit_s=600.0)
+        time.sleep(1.0)
+        # Look at the slow, rear edge, where the line is closest to the start.
+        frame = sim.capture(*view((GRASS_FIRE_XY[0] - aside, GRASS_FIRE_XY[1]), GRASS_FIRE_XY, height_m))
+        labels = sim.label(labeller, frame)
+        columns.append((frame, labels))
+        match = overlap(labels.flames, looks_like_flame(frame.left_bgr))
+        ok = match > 0.5
+        all_ok &= ok
+        print(f"{'PASS' if ok else 'FAIL'}  grass fire {picture_number + 1}: {sum(b.line_m is not None for b in scene.flames.values())} pieces of a line, "
+              f"flame labels overlap with the picture {match:.0%}")
+    cv2.imwrite(os.path.join(output_dir, "places.jpg"), np.hstack([draw_labels(f.left_bgr, l)[:2 * len(f.left_bgr)] for f, l in columns]))
     return all_ok
 
 
@@ -253,6 +292,7 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
     cv2.imwrite(os.path.join(output_dir, "labels.jpg"),
                 np.hstack([draw_labels(f.left_bgr, sim.label(labeller, f)) for f in smoky]))
     all_ok &= check_labels(sim, labeller, scene, eyes, target, output_dir)
+    all_ok &= check_places(sim, labeller, terrain, output_dir)
 
     measure_speed(sim, terrain, fires, output_dir)
     sim.clear_fires()

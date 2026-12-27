@@ -13,7 +13,7 @@ import numpy as np
 
 from ..vision.camera import get_parallel_stereo_views
 from ..world.fires import BurningScene, Wind
-from ..world.models import flame_model, flame_model_height_m
+from ..world.models import flame_model
 from .clock import read_clock
 from .config import LEFT_CAMERA, RIGHT_CAMERA, VEHICLE_NAME, StereoCameraConfig
 from .fire_mask import fire_ids
@@ -136,7 +136,9 @@ class UnrealSim:
         """
         deadline = time.monotonic() + time_limit_s
         for (kind, cell), name in list(self._spawned.items()):
-            if cell not in getattr(scene, kind):
+            wanted = getattr(scene, kind)
+            # A line of flames moves on, while everything else stays where it is.
+            if cell not in wanted or (kind == "flames" and wanted[cell].line_m is not None and wanted[cell] != self.shown.flames[cell]):
                 if time.monotonic() > deadline:
                     return
                 self.client.simDestroyObject(name)
@@ -147,9 +149,9 @@ class UnrealSim:
             if time.monotonic() > deadline:
                 return
             if ("flames", cell) not in self._spawned:
-                asset = flame_model(block.height_m)
-                stretch = block.height_m / flame_model_height_m(asset)
-                self._spawn("flames", cell, asset, block.position, block.yaw_rad, (1.0, 1.0, stretch))
+                model, lengthen, stretch = flame_model(block)
+                # Unreal's scale is north, east, up as the model lies before it is turned.
+                self._spawn("flames", cell, model.name, block.position, block.yaw_rad, (1.0, lengthen, stretch))
                 self.shown.flames[cell] = block
         for kind, asset, yaw_rad, scale in (
             ("smoke", "SM_LustraSmoke", self.wind_toward_rad, (1.0, self.smoke_lean, 1.0)),
@@ -164,7 +166,7 @@ class UnrealSim:
 
     def _spawn(self, kind: str, cell, asset: str, position, yaw_rad: float, scale) -> None:
         name = self.client.simSpawnObject(
-            f"{SPAWN_PREFIX}_{kind}_{cell[0]}_{cell[1]}_",
+            f"{SPAWN_PREFIX}_{kind}_{'_'.join(map(str, cell))}_",
             asset,
             airsim.Pose(
                 airsim.Vector3r(*enu_to_ned(position, self.ground_down_m)),

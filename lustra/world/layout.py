@@ -6,6 +6,9 @@ SMOKE_BLOCK_M = 32.0
 SCORCH_BLOCK_M = 16.0
 # There is a model for each of these flame heights, stretched a little to fit heights in between.
 FLAME_HEIGHTS_M = (1.5, 2.5, 4.0, 6.5, 10.0, 15.0, 22.0, 32.0)
+# Fire in grass is a line instead. Its models are this long, and stretched to fit.
+FLAME_LINE_M = 8.0
+FLAME_LINE_HEIGHTS_M = (1.5, 2.5)
 # flame.png: this many different flames, each a loop of FLAME_FRAMES pictures, FLAME_COLUMNS to a row.
 FLAME_VARIANTS, FLAME_FRAMES, FLAME_COLUMNS = 4, 64, 32
 # A puff of smoke rises, drifts, grows and fades in this time, over and over.

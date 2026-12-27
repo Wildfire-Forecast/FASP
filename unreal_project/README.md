@@ -87,7 +87,7 @@ because a pixel can answer several (dry grass can be burnt, for example):
 | `smoke` | Smoke covers the pixel |
 | `burnt` | The ground or plant behind any flames and smoke is burnt |
 | `dry` | It is a dry bush, dry grass or ground covered in dry grass |
-| `fuel` | It is `grass`, `shrub`, `pine`, `litter` (the forest floor), `bare` or `none` (sky) |
+| `fuel` | It is `grass`, `shrub`, `pine`, `litter` (the forest floor), `bare` (soil, rock, dirt tracks), `built` (houses, paved roads) or `none` (sky) |
 
 Ground takes its class from the 10 m land cover map, so its borders are blocky and
 don't follow the soil you see exactly. Burnt ground comes in 16 m blocks, in the picture

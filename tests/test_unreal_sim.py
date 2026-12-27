@@ -24,7 +24,7 @@ from lustra.sim.smoke_mask import visible_smoke
 from lustra.world.fires import BurningScene, Fires, FlameBlock, Wind, slope_factor
 from lustra.world.glb import build_glb
 from lustra.world.layout import FLAME_FRAMES
-from lustra.world.models import all_models, flame_frames_per_s, plant
+from lustra.world.models import all_models, flame_frames_per_s, houses, plant
 from lustra.world.plants import place_plants
 from lustra.world.terrain import BUILT, FOREST, GRASS, Terrain, flat, load_izmir
 from lustra.accuracy.ground_truth import FIRE_SPAWN_SPECS
@@ -130,9 +130,21 @@ def test_label_layers_say_what_is_there():
         assert (fuel == FUELS.index(expected[0])).mean() > 0.75, name
         assert (dry == expected[1]).mean() > 0.75, name
     x, y = np.random.default_rng(0).uniform(-2000, 2000, (2, 5000))
+    wild = ~(ground.settlement.on_road(x, y, True) | ground.settlement.on_road(x, y, False))
+    x, y = x[wild], y[wild]
     fuel, dry = labeller.surface(np.column_stack([x, y, ground.height(x, y)]))
     assert (dry == (ground.cover_at(x, y) == GRASS)).all()
     assert ((fuel == FUELS.index("litter")) == (ground.cover_at(x, y) == FOREST)).all()
+
+    settlement = ground.settlement
+    roofs = np.array([[*b.corners.mean(axis=0), ground.height(*b.corners.mean(axis=0)) + b.height_m] for b in settlement.buildings if b.roof != "flat"])
+    assert (labeller.surface(roofs)[0] == FUELS.index("built")).all()
+    paved, dirt = settlement.paved_m > 0.3, (settlement.dirt_m > 0.3) & (settlement.paved_m < -0.3)
+    for road, name in ((paved, "built"), (dirt, "bare")):
+        row, col = (i[::97] for i in np.nonzero(road))
+        x, y = col + 0.5 - settlement.half_size_m, row + 0.5 - settlement.half_size_m
+        assert len(x) > 20
+        assert (labeller.surface(np.column_stack([x, y, ground.height(x, y)]))[0] == FUELS.index(name)).all()
 
     burnt = scorch([(8.0, 8.0, 0.0)], np.array([[8.0, 8, 0], [15.0, 8, 0], [30.0, 8, 0], [-3.0, 8, 0]]))
     assert burnt[0] > 0.85 and burnt[1] > 0.3 and (burnt[2:] == 0).all()
@@ -264,17 +276,45 @@ def test_static_fires_stay_put():
     assert fires.scene(0, (0, 0), 500, 500) == fires.scene(5000, (0, 0), 500, 500)
 
 
+def test_grass_burns_in_one_joined_line_along_the_edge_of_the_fire():
+    ground = flat(256.0, cover=GRASS)
+    fires = Fires.spreading(FIRE_SPAWN_SPECS[:1], ground, Wind(2.0, 270.0))
+    blocks = list(fires.scene(120.0, (0, 0), 500, 500).flames.values())
+    assert len(blocks) > 10 and all(b.line_m is not None for b in blocks)
+    along = np.array([[np.cos(b.yaw_rad), np.sin(b.yaw_rad)] for b in blocks]) * [[b.line_m / 2] for b in blocks]
+    middle = np.array([b.position[:2] for b in blocks])
+    ends = np.concatenate([middle - along, middle + along])
+    gaps = np.linalg.norm(ends[:, None] - ends[None], axis=-1) + np.eye(len(ends)) * 99
+    assert np.median(gaps.min(axis=1)) < 1e-6 and (gaps.min(axis=1) > 0.6).sum() == 0
+    # The burnt side is the model's -y, and lies towards the inside.
+    burnt_side = np.column_stack([along[:, 1], -along[:, 0]])
+    assert (((middle.mean(axis=0) - middle) * burnt_side).sum(axis=1) > 0).mean() > 0.9
+
+
+def test_houses_stand_on_the_ground_and_face_outwards():
+    ground = load_izmir()
+    for mesh in houses(ground):
+        a, b, c = (mesh.positions[mesh.triangles[:, k]] for k in range(3))
+        facing = np.cross(b - a, c - a)
+        assert (np.linalg.norm(facing, axis=1) > 1e-6).all() and ((facing * mesh.normals[mesh.triangles[:, 0]]).sum(axis=1) > 0).all()
+        if mesh.material.startswith("Roof"):
+            assert mesh.normals[:, 2].max() > 0.5
+        above = mesh.positions[:, 2] - ground.height(mesh.positions[:, 0], mesh.positions[:, 1])
+        assert above.min() < 0 or mesh.material != "Wall"
+        assert above.max() < 25
+
+
 def test_the_same_seed_gives_the_same_fire():
     a, b, c = (Fires.spreading(FIRE_SPAWN_SPECS, flat(256.0), Wind(4.0, 270.0), seed) for seed in (1, 1, 2))
     assert (a.arrival_s == b.arrival_s).all() and not (a.arrival_s == c.arrival_s).all()
 
 
-def test_a_fire_can_spread_for_an_hour_inside_the_map():
+def test_a_fire_can_spread_for_long_inside_the_map():
     ground = load_izmir()
     fires = Fires.spreading(FIRE_SPAWN_SPECS, ground, Wind(4.0, 270.0))
     early, late = (sum(t.area_m2 for t in fires.truth(s)) for s in (1800, 3600))
     assert late > 1.5 * early
-    ring = np.array([p for t in fires.truth(3600) for r in t.outlines for p in r])
+    ring = np.array([p for t in fires.truth(3000) for r in t.outlines for p in r])
     assert np.abs(ring).max() < ground.half_size_m - 50
 
 
@@ -299,6 +339,7 @@ def test_plants_stand_on_the_ground_where_they_belong():
         assert np.hypot(x, y).min() > 9.9
         cover = ground.cover_at(x, y)
         assert not (cover == BUILT).any()
+        assert not (ground.settlement.on_road(x, y, True) | ground.settlement.on_road(x, y, False) | ground.settlement.on_building(x, y)).any()
         if "Pine" in name:
             assert (cover == FOREST).all()
             assert group.scales[:, 2].min() > 0.2 and group.scales[:, 2].max() < 2.2

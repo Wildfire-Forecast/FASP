@@ -39,7 +39,7 @@ def plant_heights() -> np.ndarray:
     lumps = 0.16 * lumps / lumps.std()
     for name, plants in place_plants(load_izmir()).items():
         kind = name.removeprefix("SM_Lustra")
-        if kind not in PLANTS or kind == "GrassTuft":
+        if kind not in PLANTS or kind in ("GrassTuft", "GrassPatch"):
             continue
         leaves = plant(kind, 0)[-1].positions
         # Few twigs reach the full width of the crown.

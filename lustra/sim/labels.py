@@ -26,13 +26,15 @@ from ..world.fires import BurningScene
 from ..world.layout import SCORCH_BLOCK_M
 from ..world.models import plant_size_m
 from ..world.plants import place_plants
+from ..world.settlement import OVERHANG_M
 from ..world.terrain import BARE, BUILT, FOREST, GRASS, SHRUB, Terrain
 from .fire_mask import MIN_OPACITY, visible_flames
 from .smoke_mask import visible_smoke
 
-FUELS = ("none", "grass", "shrub", "pine", "litter", "bare")  # "none" is sky, and ground beyond the depth camera's range
+FUELS = ("none", "grass", "shrub", "pine", "litter", "bare", "built")  # "none" is sky, and ground beyond the depth camera's range
+# "built" is houses and paved roads; dirt tracks are "bare".
 # "litter" is the needles and dead wood on the forest floor, which looks like soil from above.
-GRASS_FUEL, SHRUB_FUEL, PINE_FUEL, LITTER_FUEL, BARE_FUEL = range(1, 6)
+GRASS_FUEL, SHRUB_FUEL, PINE_FUEL, LITTER_FUEL, BARE_FUEL, BUILT_FUEL = range(1, 7)
 
 MIN_SMOKE_OPACITY = 0.35
 # Flames behind more smoke than this can't be made out.
@@ -45,9 +47,9 @@ _TRUNK_M = 0.3
 _CROWN_BASE = {"PineTall": 0.25, "PineYoung": 0.05}
 _PLANT_FOOT_M = 0.25  # lower than this above the ground counts as ground
 
-_GROUND_FUEL = {FOREST: LITTER_FUEL, SHRUB: SHRUB_FUEL, GRASS: GRASS_FUEL, BARE: BARE_FUEL, BUILT: BARE_FUEL}
+_GROUND_FUEL = {FOREST: LITTER_FUEL, SHRUB: SHRUB_FUEL, GRASS: GRASS_FUEL, BARE: BARE_FUEL, BUILT: BARE_FUEL}  # yards
 _PLANT_KINDS = (("PineTall", PINE_FUEL, False), ("PineYoung", PINE_FUEL, False), ("Shrub", SHRUB_FUEL, False), ("DryBush", SHRUB_FUEL, True),
-                ("GrassTuft", GRASS_FUEL, True), ("Rock", BARE_FUEL, False), ("FallenTrunk", LITTER_FUEL, False))
+                ("GrassTuft", GRASS_FUEL, True), ("GrassPatch", GRASS_FUEL, True), ("Rock", BARE_FUEL, False), ("FallenTrunk", LITTER_FUEL, False))
 
 
 @dataclass
@@ -90,7 +92,8 @@ class Labeller:
         fuel, dry = np.zeros(depth.shape, np.uint8), np.zeros(depth.shape, bool)
         fuel[found], dry[found] = self.surface(points)
         burnt = np.zeros(depth.shape, bool)
-        burnt[found] = scorch(scene.scorched.values(), points) >= MIN_SCORCH
+        # The soot stays off the houses.
+        burnt[found] = (scorch(scene.scorched.values(), points) >= MIN_SCORCH) & ~self._on_building(points)
         return Labels((flames >= MIN_OPACITY) & (before_flames <= MAX_SMOKE_BEFORE_FLAMES),
                       smoke >= MIN_SMOKE_OPACITY, burnt, dry, fuel)
 
@@ -105,13 +108,25 @@ class Labeller:
         rays = forward + x[:, None] * right - y[:, None] * up
         return frame.left_eye + rays * depth[found][:, None], found
 
+    def _on_building(self, points: np.ndarray) -> np.ndarray:
+        if self.terrain.settlement is None:
+            return np.zeros(len(points), bool)
+        above = points[:, 2] - self.terrain.height(points[:, 0], points[:, 1])
+        return self.terrain.settlement.on_building(points[:, 0], points[:, 1], OVERHANG_M + 0.5) & (above > _PLANT_FOOT_M)
+
     def surface(self, points: np.ndarray):
         """Fuel, and whether it is dry, of points (n, 3) on the ground or on plants."""
         cover = self.terrain.cover_at(points[:, 0], points[:, 1])
         fuel = np.array([_GROUND_FUEL[c] for c in range(5)], np.uint8)[cover]
         dry = cover == GRASS
         above = points[:, 2] - self.terrain.height(points[:, 0], points[:, 1])
-        plant = np.nonzero(above > _PLANT_FOOT_M)[0]
+        building = self._on_building(points)
+        if self.terrain.settlement is not None:
+            for paved, kind in ((False, BARE_FUEL), (True, BUILT_FUEL)):
+                road = self.terrain.settlement.on_road(points[:, 0], points[:, 1], paved) & (above <= _PLANT_FOOT_M)
+                fuel[road], dry[road] = kind, False
+            fuel[building], dry[building] = BUILT_FUEL, False
+        plant = np.nonzero((above > _PLANT_FOOT_M) & ~building)[0]
         if not len(plant):
             return fuel, dry
         # The plant whose outline reaches the point best: how far out it is as a share of the plant's size.

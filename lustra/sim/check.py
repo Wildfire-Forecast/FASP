@@ -28,7 +28,7 @@ from ..world.fires import Fires, Wind
 from ..world.terrain import Terrain, load_izmir
 from . import SimulatorError, StereoCameraConfig, UnrealSim
 from .fire_mask import MIN_OPACITY, visible_flames
-from .labels import FUELS, Labeller, Labels
+from .labels import FUELS, MIN_SMOKE_OPACITY, Labeller, Labels
 
 MIN_FIRE_PIXELS = 200
 VIEW_DISTANCES_M = (60.0, 100.0, 150.0)
@@ -119,31 +119,49 @@ def draw_labels(picture: np.ndarray, labels: Labels) -> np.ndarray:
     return np.vstack([picture, FUEL_BGR[labels.fuel], ground, fire])
 
 
-def check_labels(sim: UnrealSim, labeller: Labeller, smoky, clear, output_dir: str) -> bool:
-    """Compare the smoke labels with what smoke changed in the picture, and burnt ground with its brightness."""
-    all_ok, columns = True, []
-    for i, (frame, before) in enumerate(zip(smoky, clear)):
-        if frame.time_s is None:
-            print("FAIL  labels: no clock in the depth image")
-            return False
-        started = time.perf_counter()
-        labels = sim.label(labeller, frame)
-        seconds = time.perf_counter() - started
-        # Flames move, so look at smoke only away from them.
-        calm = ~(cv2.dilate((looks_like_flame(before) | looks_like_flame(frame.left_bgr) | labels.flames).astype(np.uint8),
-                            np.ones((25, 25), np.uint8)) > 0)
-        grey, old = (cv2.GaussianBlur(p, (0, 0), 3).astype(float).mean(axis=2) for p in (frame.left_bgr, before))
-        changed = np.abs(grey - old) > 25
-        found = overlap(labels.smoke & calm, changed & calm)
-        burnt, other = labels.burnt & calm & ~labels.smoke, ~labels.burnt & calm & ~labels.smoke & (labels.fuel > 0)
-        dark = f"{old[burnt].mean():.0f} against {old[other].mean():.0f}" if burnt.sum() > 500 and other.sum() > 500 else "too little to compare"
-        ok = found > 0.5
+def brightness(picture: np.ndarray) -> np.ndarray:
+    # Blurred, because the plants move in the wind.
+    return cv2.GaussianBlur(picture, (0, 0), 3).astype(float).mean(axis=2)
+
+
+def check_labels(sim: UnrealSim, labeller: Labeller, scene, eyes, target, output_dir: str) -> bool:
+    """Compare the burnt and smoke labels with what burnt ground and smoke change in the picture, each on its own.
+
+    With flames in the picture this can't be measured, because they flicker and light up everything near them.
+    """
+    def pictures(wait_s, **without):
+        sim.show(dataclasses.replace(scene, **without), time_limit_s=600.0)
+        time.sleep(wait_s)
+        frames = [sim.capture(eye, target) for eye in eyes]
+        return frames, [sim.label(labeller, frame) for frame in frames]
+
+    before, _ = pictures(1.0, flames={}, smoke={}, scorched={})
+    if any(frame.time_s is None for frame in before):
+        print("FAIL  labels: no clock in the depth image")
+        return False
+    burnt, burnt_labels = pictures(1.0, flames={}, smoke={})
+    smoky, smoke_labels = pictures(5.0, flames={})
+    all_ok = True
+    for i in range(len(eyes)):
+        old, black, grey = (brightness(frames[i].left_bgr) for frames in (before, burnt, smoky))
+        fuel = burnt_labels[i].fuel
+        plants = (fuel == FUELS.index("pine")) | (fuel == FUELS.index("shrub"))
+        # Shadows are too dark to see a change in.
+        lit = old > 30
+        darker = black < 0.65 * old
+        on_ground, on_plants = (overlap(burnt_labels[i].burnt & lit & part, darker & lit & part) for part in (~plants, plants))
+        smoke_brightness = np.percentile(grey, 98)
+        clear = black < smoke_brightness - 40
+        opacity = (grey - black) / np.maximum(smoke_brightness - black, 1.0)
+        in_smoke = overlap(smoke_labels[i].smoke & clear, (opacity >= MIN_SMOKE_OPACITY) & clear)
+        ok = on_ground > 0.6 and in_smoke > 0.6
         all_ok &= ok
-        fuels = ", ".join(f"{name} {(labels.fuel == n).mean():.0%}" for n, name in enumerate(FUELS) if n)
-        print(f"{'PASS' if ok else 'FAIL'}  labels {i + 1}: smoke overlaps what changed by {found:.0%}; burnt {labels.burnt.mean():.0%} of the view, "
-              f"brightness {dark}; dry {labels.dry.mean():.0%}; {fuels}; made in {seconds:.1f} s")
-        columns.append(draw_labels(frame.left_bgr, labels))
-    cv2.imwrite(os.path.join(output_dir, "labels.jpg"), np.hstack(columns))
+        fuels = ", ".join(f"{name} {(fuel == n).mean():.0%}" for n, name in enumerate(FUELS) if n)
+        print(f"{'PASS' if ok else 'FAIL'}  labels {i + 1}: overlap with the picture: smoke {in_smoke:.0%}, burnt ground {on_ground:.0%}, "
+              f"burnt plants {on_plants:.0%}; burnt {burnt_labels[i].burnt.mean():.0%} of the view, dry {burnt_labels[i].dry.mean():.0%}; {fuels}")
+    cv2.imwrite(os.path.join(output_dir, "burnt.jpg"), np.vstack([
+        np.hstack([f.left_bgr for f in before]), np.hstack([f.left_bgr for f in burnt]),
+        np.hstack([draw_labels(f.left_bgr, l)[2 * len(f.left_bgr):3 * len(f.left_bgr)] for f, l in zip(burnt, burnt_labels)])]))
     return all_ok
 
 
@@ -195,7 +213,7 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
 
     stereo = StereoProcessor((camera.width / 2.0) / np.tan(np.deg2rad(camera.fov_deg) / 2.0), camera.baseline_m)
     target = np.array([*center, terrain.height(*center)])
-    frame_times, frames, views, eyes = [], [], [], []
+    frame_times, views, eyes = [], [], []
     for distance in VIEW_DISTANCES_M:
         for name, direction in (("west", (-0.77, 0.0)), ("south", (0.0, -0.77))):
             # 40 degrees above the horizon.
@@ -226,15 +244,15 @@ def run_check(host: str, port: int, output_dir: str) -> bool:
                         np.hstack([frame.left_bgr, frame.right_bgr, overlay]))
             views.append(overlay)
             eyes.append(eye)
-            frames.append(frame)
 
-    clear = [frame.left_bgr for frame in frames]
     sim.show(scene, time_limit_s=600.0)
     time.sleep(5.0)
     smoky = [sim.capture(eye, target) for eye in eyes]
     cv2.imwrite(os.path.join(output_dir, "fires.jpg"), np.vstack([np.hstack([f.left_bgr for f in smoky]), np.hstack(views)]))
     labeller = Labeller(terrain)
-    all_ok &= check_labels(sim, labeller, smoky, clear, output_dir)
+    cv2.imwrite(os.path.join(output_dir, "labels.jpg"),
+                np.hstack([draw_labels(f.left_bgr, sim.label(labeller, f)) for f in smoky]))
+    all_ok &= check_labels(sim, labeller, scene, eyes, target, output_dir)
 
     measure_speed(sim, terrain, fires, output_dir)
     sim.clear_fires()

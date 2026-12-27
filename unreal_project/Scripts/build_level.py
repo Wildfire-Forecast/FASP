@@ -99,11 +99,11 @@ class MaterialBuilder:
             kind = unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR
         return self.node(unreal.MaterialExpressionTextureObject, texture=texture, sampler_type=kind)
 
-    def to_camera(self):
-        """Vector from the object to the camera that is looking."""
+    def to_camera(self, start=unreal.MaterialExpressionObjectPositionWS):
+        """Vector to the camera that is looking, from the middle of the object's bounds unless told otherwise."""
         difference = self.node(unreal.MaterialExpressionSubtract)
         self.link(self.node(unreal.MaterialExpressionCameraPositionWS), difference, "A")
-        self.link(self.node(unreal.MaterialExpressionObjectPositionWS), difference, "B")
+        self.link(self.node(start), difference, "B")
         short = self.node(unreal.MaterialExpressionTruncateLWC)
         self.link(difference, short, "")
         return short
@@ -250,14 +250,14 @@ return Texture2DSample(Tex, TexSampler, uv).a * 0.45 * smoothstep(0, 0.12, age) 
            Tex=picture, UV=uv, Extra=extra, Time=time)
     m.code("MP_WORLD_POSITION_OFFSET", 3, age + """
 float3 drift = float3(0, 0, 600 + 5500 * age) + Downwind * 6000 * pow(age, 1.3);
+float3 placed = (Along * Offset.x + float3(0, 0, 1) * Offset.y) * 100;
 // Face the camera from where the puff is now, or puffs near the camera show their thin edge.
-float3 toward = normalize(ToCamera - drift);
+float3 toward = normalize(ToCamera + placed - drift);
 float3 right = normalize(cross(float3(0, 0, 1), toward + float3(0.001, 0, 0)));
 float3 upward = cross(toward, right);
 float size = lerp(9, 39, age);
-float3 placed = (Along * Offset.x + float3(0, 0, 1) * Offset.y) * 100;
 return (right * Offset.x + upward * Offset.y) * size * 100 - placed + drift;""",
-           ToCamera=m.to_camera(), Along=m.axis(1, 0, 0), Downwind=m.axis(0, 1, 0), Offset=m.uv(1), Extra=extra, Time=time)
+           ToCamera=m.to_camera(unreal.MaterialExpressionWorldPosition), Along=m.axis(1, 0, 0), Downwind=m.axis(0, 1, 0), Offset=m.uv(1), Extra=extra, Time=time)
     return m.finish()
 
 

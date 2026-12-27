@@ -288,7 +288,17 @@ def scorch_blueprint():
     """A decal that blackens the ground and the plants on one block of burnt ground."""
     m = MaterialBuilder("Scorch").set(
         material_domain=unreal.MaterialDomain.MD_DEFERRED_DECAL, blend_mode=unreal.BlendMode.BLEND_TRANSLUCENT)
-    m.code("MP_BASE_COLOR", 3, "return float3(0.018, 0.016, 0.015) + 0 * UV.x;", UV=m.uv(0))
+    m.code("MP_BASE_COLOR", 3, """
+// Soot with patches of paler ash, from noise at two sizes.
+float ash = 0;
+for (int i = 0; i < 2; i++) {
+    float2 p = At.xy / (i ? 45 : 260), cell = floor(p), f = smoothstep(0, 1, frac(p));
+    float4 corners = frac(sin(float4(dot(cell, float2(12.9898, 78.233)), dot(cell + float2(1, 0), float2(12.9898, 78.233)),
+        dot(cell + float2(0, 1), float2(12.9898, 78.233)), dot(cell + float2(1, 1), float2(12.9898, 78.233)))) * 43758.5453);
+    ash += 0.5 * lerp(lerp(corners.x, corners.y, f.x), lerp(corners.z, corners.w, f.x), f.y);
+}
+return lerp(float3(0.012, 0.011, 0.010), float3(0.075, 0.072, 0.068), smoothstep(0.5, 0.95, ash));
+""", At=m.node(unreal.MaterialExpressionWorldPosition))
     m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
     m.code("MP_OPACITY", 1, "float2 edge = smoothstep(0, 0.2, 0.5 - abs(UV - 0.5)); return 0.9 * edge.x * edge.y;", UV=m.uv(0))
     material = m.finish()
@@ -305,8 +315,8 @@ def scorch_blueprint():
     if not isinstance(decal, unreal.DecalComponent):
         raise RuntimeError(f"Could not add a decal to BP_LustraScorch: {reason}")
     decal.set_editor_property("decal_material", material)
-    # 16 m blocks, with an overlap where the edges fade. Decals look along their x axis, so point that down.
-    decal.set_editor_property("decal_size", unreal.Vector(3000, 1050, 1050))
+    # 16 m blocks. At this size two fading edges together are as black as the middle, so no lines show. Decals look along their x axis, so point that down.
+    decal.set_editor_property("decal_size", unreal.Vector(3000, 1100, 1100))
     decal.set_editor_property("relative_rotation", unreal.Rotator(roll=0, pitch=-90, yaw=0))
     unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
     assets.save_loaded_asset(blueprint)
@@ -448,6 +458,8 @@ def scatter_plants(level, meshes):
         kind.set_editor_property("mesh", meshes[name])
         reach = PLANT_RANGE_CM.get(name, PINE_RANGE_CM)
         kind.set_editor_property("cull_distance", struct(unreal.Int32Interval, min=int(reach * 0.8), max=reach))
+        # Without this, burnt ground leaves its plants green.
+        kind.set_editor_property("receives_decals", True)
         kind.set_editor_property("cast_shadow", name not in ("SM_LustraGrassTuft", "SM_LustraDryBush"))
         assets.save_loaded_asset(kind)
 

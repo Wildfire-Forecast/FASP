@@ -22,7 +22,7 @@ import numpy as np
 from ..vision.geometry import get_camera_basis
 from ..world.fires import FlameBlock
 from ..world.layout import FLAME_BLOCK_M, FLAME_COLUMNS, FLAME_FRAMES, FLAME_VARIANTS
-from ..world.models import TEXTURE_DIR, FlameCard, flame_cards, flame_frames_per_s, flame_model, flame_model_height_m
+from ..world.models import TEXTURE_DIR, FlameCard, flame_frames_per_s, flame_model
 
 # A pixel counts as flame where the flames in front of the trees and the ground are together this opaque.
 # Flames glow, so even thin ones look like fire.
@@ -100,10 +100,10 @@ def visible_flames(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, targe
         toward = np.array([to_camera[0] / length, to_camera[1] / length, 0.0])
         sideways = np.array([toward[1], -toward[0], 0.0])  # the way the material in build_level.py turns them
         cos, sin = math.cos(block.yaw_rad), math.sin(block.yaw_rad)
-        model_height_m = flame_model_height_m(flame_model(block.height_m))
-        stretch = block.height_m / model_height_m
-        for card in flame_cards(model_height_m):
-            foot = base + [card.x * cos - card.y * sin, card.x * sin + card.y * cos, card.bottom * stretch]
+        model, lengthen, stretch = flame_model(block)
+        for card in model.cards:
+            x = card.x * lengthen
+            foot = base + [x * cos - card.y * sin, x * sin + card.y * cos, card.bottom * stretch]
             half, tip = sideways * card.width / 2, np.array([0.0, 0.0, card.height * stretch])
             corners = np.array([foot - half, foot + half, foot + half + tip, foot - half + tip]) - eye
             z = corners @ forward
@@ -117,7 +117,7 @@ def visible_flames(blocks: Iterable[FlameBlock], depth_m: np.ndarray, eye, targe
                 continue
             in_window = np.float32(np.column_stack([u - left, v - top]))
             window = (end_u - left, end_v - top)
-            picture = card_opacity(card, model_height_m, time_s, float(v.max() - v.min()))
+            picture = card_opacity(card, model.height_m, time_s, float(v.max() - v.min()))
             rows, cols = picture.shape
             first, last = (cols, 0) if card.mirrored else (0, cols)
             warp = cv2.getPerspectiveTransform(np.float32([[first, rows], [last, rows], [last, 0], [first, 0]]), in_window)

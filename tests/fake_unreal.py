@@ -18,7 +18,7 @@ import numpy as np
 
 GROUND_DOWN_M = 2.0  # the Player Start floats 2 m above the ground
 RISE_TO_EAST = 0.15
-MODEL_NAME = r"SM_LustraSmoke|SM_LustraFlame(\d+)cm"
+MODEL_NAME = r"SM_LustraSmoke|SM_LustraFlame(?:Line)?(\d+)cm"
 SKY_DEPTH_M = 65504.0
 SCENE, DEPTH_PLANAR = 0, 1
 TIME_S = 1234.5678
@@ -75,7 +75,7 @@ class FakeUnreal:
             return ""
         while name in self.objects:
             name += "_1"
-        flame = re.fullmatch(r"SM_LustraFlame(\d+)cm", asset)
+        flame = re.fullmatch(r"SM_LustraFlame(?:Line)?(\d+)cm", asset)
         height = scale["z_val"] * (int(flame[1]) / 100 if flame else 1)
         self.objects[name] = (asset, xyz(pose["position"]), height)
         return name

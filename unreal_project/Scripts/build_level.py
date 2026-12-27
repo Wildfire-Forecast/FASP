@@ -27,13 +27,14 @@ FLAME_BRIGHTNESS = 3.0
 # Beyond these distances plants aren't drawn.
 PLANT_RANGE_CM = {
     "SM_LustraShrub0": 35000, "SM_LustraShrub1": 35000, "SM_LustraShrub2": 35000, "SM_LustraDryBush": 14000,
-    "SM_LustraGrassTuft": 9000, "SM_LustraRock": 40000, "SM_LustraFallenTrunk": 25000,
+    "SM_LustraGrassTuft": 9000, "SM_LustraGrassPatch": 22000, "SM_LustraRock": 40000, "SM_LustraFallenTrunk": 25000,
 }
 PINE_RANGE_CM = 250000
 # Share of the picture's height a plant fills when Unreal changes to a simpler version: about
 # 70 m and 220 m away for a 10 m pine, 40 m and 100 m for a 2 m shrub. Left to itself, Unreal changes much closer.
 PINE_SCREEN_SIZES = [1.0, 0.14, 0.045]
 SHRUB_SCREEN_SIZES = [1.0, 0.05, 0.02]
+GRASS_PATCH_SCREEN_SIZES = [1.0, 0.09, 0.035]
 
 assets = unreal.EditorAssetLibrary
 tools = unreal.AssetToolsHelpers.get_asset_tools()
@@ -169,8 +170,16 @@ def solid_material(name, texture, scale=1.0):
     return m.finish(unreal.MaterialUsage.MATUSAGE_INSTANCED_STATIC_MESHES)
 
 
-def ground_material(textures, half_size_m):
-    """Needle litter, dry grass and bare soil, mixed by the cover map. The UVs are kilometres."""
+def house_material(name, texture):
+    """The second UV set says how bright each face is."""
+    m = MaterialBuilder(name)
+    m.code("MP_BASE_COLOR", 3, "return Texture2DSample(Tex, TexSampler, UV).rgb * Tint.x;", Tex=m.texture(texture), UV=m.uv(0), Tint=m.uv(1))
+    m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=0.85))
+    return m.finish()
+
+
+def ground_material(textures, half_size_m, road_edge_range_m):
+    """Needle litter, dry grass and bare soil, mixed by the cover map, with the roads on top. The UVs are kilometres."""
     m = MaterialBuilder("Ground")
     near = """
 float2 metres = float2(UV.x, 1 - UV.y) * 1000;
@@ -184,14 +193,19 @@ float2 wide = float2(0.326 * metres.x - 0.946 * metres.y, 0.946 * metres.x + 0.3
 float a = saturate((Depth - 1500) / 6000), b = saturate((Depth - 10000) / 30000);
 float3 c = w.r * LITTER + w.g * GRASS + w.b * SOIL;
 float patch = Texture2DSample(Soil, SoilSampler, metres.yx / 150).g;
-return c * lerp(0.75, 1.25, saturate((patch - 0.15) * 3));
-""".replace("HALF", f"{half_size_m:.1f}")
+c *= lerp(0.75, 1.25, saturate((patch - 0.15) * 3));
+// How far inside the edge of a dirt track and of a paved road this is, in metres. Worn edges aren't straight.
+float2 inside = (Texture2DSample(Roads, RoadsSampler, map).gr - 0.5) * RANGE + (patch - 0.25) * 0.8;
+float track = saturate(inside.x / 0.6 + 0.5) * (1 - 0.55 * saturate((inside.x - 1.25) / 0.3));
+c = lerp(c, SOIL * 1.15, track);
+return lerp(c, Texture2DSample(Paved, PavedSampler, metres / 6).rgb * 0.75, saturate(inside.y / 0.25 + 0.5));
+""".replace("HALF", f"{half_size_m:.1f}").replace("RANGE", f"{2 * road_edge_range_m:.1f}")
     for name in ("Litter", "Grass", "Soil"):
         fine, middle, wide = (f"Texture2DSample({name}, {name}Sampler, {uv}).rgb" for uv in ("fine", "middle", "wide"))
         near = near.replace(name.upper(), f"lerp(lerp({fine}, {middle}, a), {wide}, b)")
     m.code("MP_BASE_COLOR", 3, near, UV=m.uv(0), Depth=m.node(unreal.MaterialExpressionPixelDepth), Weights=m.texture(textures["ground_weights"]),
            Litter=m.texture(textures["ground_litter"]), Grass=m.texture(textures["ground_grass"]),
-           Soil=m.texture(textures["ground_soil"]))
+           Soil=m.texture(textures["ground_soil"]), Roads=m.texture(textures["roads"]), Paved=m.texture(textures["road_paved"]))
     m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
     return m.finish()
 
@@ -325,8 +339,8 @@ return lerp(float3(0.012, 0.011, 0.010), float3(0.075, 0.072, 0.068), smoothstep
 
 def import_textures(level):
     names = sorted({t for t in level["surface_textures"].values() if t}
-                   | {"ground_litter.jpg", "ground_grass.jpg", "ground_soil.jpg", "far_photo.jpg"})
-    paths = [os.path.join(level["texture_dir"], n) for n in names] + [os.path.join(INPUT_DIR, "ground_weights.png")]
+                   | {"ground_litter.jpg", "ground_grass.jpg", "ground_soil.jpg", "road_paved.jpg", "far_photo.jpg"})
+    paths = [os.path.join(level["texture_dir"], n) for n in names] + [os.path.join(INPUT_DIR, n) for n in ("ground_weights.png", "roads.png")]
     textures = {}
     for path in paths:
         name = os.path.splitext(os.path.basename(path))[0]
@@ -334,10 +348,10 @@ def import_textures(level):
         texture = assets.load_asset(f"{CONTENT_DIR}/Textures/{name}")
         if not isinstance(texture, unreal.Texture2D):
             raise RuntimeError(f"Could not import {path}")
-        if name == "ground_weights":
+        if name in ("ground_weights", "roads"):
             texture.set_editor_property("srgb", False)
             texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP)
-        if name in ("ground_weights", "far_photo"):
+        if name in ("ground_weights", "roads", "far_photo"):
             texture.set_editor_property("address_x", unreal.TextureAddress.TA_CLAMP)
             texture.set_editor_property("address_y", unreal.TextureAddress.TA_CLAMP)
         if path.endswith(".png") and "plants" in path:
@@ -361,11 +375,12 @@ def make_materials(level, textures):
              for name, file in level["surface_textures"].items() if file and file.startswith("plants/")}
     return {
         **{name: make(name, picture(name)) for name, make in scans.items()},
+        **{name: house_material(name, picture(name)) for name in ("RoofTiles", "RoofMetal", "RoofConcrete", "Wall")},
         "PineBark": solid_material("PineBark", picture("PineBark")),
         "Flame": flame_material(picture("Flame"), level["flame_frames"], level["flame_columns"], level["flame_variants"], level["flame_frame_px"]),
         "Smoke": smoke_material(picture("Smoke"), level["smoke_life_s"]),
         "Clock": clock_material(level["clock"]),
-        "Ground": ground_material(textures, level["half_size_m"]),
+        "Ground": ground_material(textures, level["half_size_m"], level["road_edge_range_m"]),
         "FarGround": far_ground_material(textures["far_photo"], level["far_half_size_m"]),
     }
 
@@ -442,7 +457,7 @@ def join_levels_of_detail(meshes):
             if meshes_editor.set_lod_from_static_mesh(plant, lod, meshes[f"{name}_LOD{lod}"], 0, True) < 0:
                 raise RuntimeError(f"Could not add level of detail {lod} to {name}")
         unreal.log(f"Lustra: {name} would change detail at {list(meshes_editor.get_lod_screen_sizes(plant))}")
-        if not meshes_editor.set_lod_screen_sizes(plant, PINE_SCREEN_SIZES if "Pine" in name else SHRUB_SCREEN_SIZES):
+        if not meshes_editor.set_lod_screen_sizes(plant, PINE_SCREEN_SIZES if "Pine" in name else GRASS_PATCH_SCREEN_SIZES if "GrassPatch" in name else SHRUB_SCREEN_SIZES):
             raise RuntimeError(f"Could not set when {name} changes to a simpler version")
         assets.save_loaded_asset(plant)
         plants[name] = plant
@@ -460,7 +475,7 @@ def scatter_plants(level, meshes):
         kind.set_editor_property("cull_distance", struct(unreal.Int32Interval, min=int(reach * 0.8), max=reach))
         # Without this, burnt ground leaves its plants green.
         kind.set_editor_property("receives_decals", True)
-        kind.set_editor_property("cast_shadow", name not in ("SM_LustraGrassTuft", "SM_LustraDryBush"))
+        kind.set_editor_property("cast_shadow", name not in ("SM_LustraGrassTuft", "SM_LustraGrassPatch", "SM_LustraDryBush"))
         assets.save_loaded_asset(kind)
 
         values = array.array("f")
@@ -499,6 +514,10 @@ def build_level(level, meshes, scorch):
             actor = actors.spawn_actor_from_object(mesh, unreal.Vector(0, 0, 0))
             actor.set_actor_label(name)
             actor.set_folder_path("Ground")
+    houses = actors.spawn_actor_from_object(meshes["SM_LustraHouses"], unreal.Vector(0, 0, 0))
+    houses.set_actor_label("Houses")
+    # The labels say that houses don't burn, so keep the soot off them.
+    houses.static_mesh_component.set_editor_property("receives_decals", False)
     clock = actors.spawn_actor_from_object(meshes["SM_LustraClock"], unreal.Vector(0, 0, 0))
     clock.set_actor_label("Clock")
     clock.static_mesh_component.set_editor_property("cast_shadow", False)

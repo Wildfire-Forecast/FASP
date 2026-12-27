@@ -33,7 +33,8 @@ import numpy as np
 from ..accuracy.ground_truth import FireSpawnSpec
 from ..config import get_project_paths
 from ..world.fires import IGNITION_RADIUS_M, BurningScene, Fires, FlameBlock, Wind
-from ..world.layout import FLAME_HEIGHTS_M
+from ..world.layout import FLAME_LINE_M
+from ..world.models import FLAME_MODELS
 from ..world.terrain import FOREST, GRASS, ORIGIN_LAT, SHRUB, Terrain, load_izmir
 from . import SimulatorError, StereoCameraConfig, UnrealSim
 from .check import looks_like_flame
@@ -168,8 +169,8 @@ class Recorder:
 
     def warm_up(self) -> None:
         """Look at every kind of flame and at smoke, because Unreal leaves them out until it has prepared them."""
-        flames = {(0, i): FlameBlock(0, (15.0 * i, 0.0, self.terrain.height(15.0 * i, 0.0)), 0.0, height)
-                  for i, height in enumerate(FLAME_HEIGHTS_M)}
+        flames = {(0, i): FlameBlock(0, (15.0 * i, 0.0, self.terrain.height(15.0 * i, 0.0)), 0.0, height, line_m)
+                  for i, (height, line_m) in enumerate([(m.height_m, FLAME_LINE_M if m.in_line else None) for m in FLAME_MODELS])}
         middle = np.array([7.5 * len(flames), 0.0, self.terrain.height(7.5 * len(flames), 0.0)])
         self.sim.clear_fires()
         self.sim.show(BurningScene(flames, {(0, 0): tuple(middle)}, {(0, 0): tuple(middle)}), time_limit_s=60.0)

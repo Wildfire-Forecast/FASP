@@ -13,14 +13,17 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .layout import FLAME_BLOCK_M, FLAME_HEIGHTS_M, FLAME_VARIANTS, SMOKE_BLOCK_M
+from .fires import FlameBlock
+from .layout import FLAME_BLOCK_M, FLAME_HEIGHTS_M, FLAME_LINE_HEIGHTS_M, FLAME_LINE_M, FLAME_VARIANTS, SMOKE_BLOCK_M
+from .settlement import OVERHANG_M
 from .terrain import DATA_DIR, FAR_CELL_M, FAR_HALF_SIZE_M, Terrain, _read
 
 GROUND_TILES = 8  # per side
 TALL_PINES = ("PineTall0", "PineTall1", "PineTall2")
 YOUNG_PINES = ("PineYoung0", "PineYoung1", "PineYoung2")
 SHRUBS = ("Shrub0", "Shrub1", "Shrub2")
-PLANTS = (*TALL_PINES, *YOUNG_PINES, *SHRUBS, "DryBush", "GrassTuft")
+PLANTS = (*TALL_PINES, *YOUNG_PINES, *SHRUBS, "DryBush", "GrassTuft", "GrassPatch")
+GRASS_PATCH_M = 3.0
 SOLIDS = ("Rock", "FallenTrunk")
 
 
@@ -130,13 +133,35 @@ def plant_height_m(name: str) -> float:
 
 def plant_size_m(name: str) -> Tuple[float, float]:
     """Radius and height of a plant, rock or log."""
+    if name == "GrassPatch":
+        [patch] = _grass_patch(0)
+        return GRASS_PATCH_M / 2, float(patch.positions[:, 2].max())
     scan = _scan(name)
     points = scan["cards0" if "cards0" in scan else "positions"].reshape(-1, 3)
     return float(np.hypot(points[:, 0], points[:, 1]).max()), float(points[:, 2].max())
 
 
+def _grass_patch(level: int) -> List[Mesh]:
+    """Tufts of dry grass over a square, thinning out at its edges. The tufts are those of GrassTuft."""
+    rng = np.random.default_rng(5)
+    [tuft] = plant("GrassTuft", 0)
+    count = 34
+    place = rng.normal(0, 0.27, (count, 2)).clip(-0.55, 0.55) * GRASS_PATCH_M
+    turn, size = rng.uniform(0, 2 * np.pi, count), rng.uniform(0.7, 1.7, count)
+    tufts = []
+    # Simpler patches have fewer, larger tufts, so that they cover as much.
+    for k in range((count, count // 2, count // 4)[level]):
+        c, s = np.cos(turn[k]), np.sin(turn[k])
+        larger = size[k] * (1.0, 1.35, 1.8)[level]
+        points = tuft.positions @ np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]]) * [larger, larger, min(larger, 1.5)]
+        tufts.append(Mesh("GrassTuft", points + [*place[k], -0.03], tuft.normals, tuft.uvs, tuft.triangles))
+    return [merge(tufts)]
+
+
 def plant(name: str, level: int) -> List[Mesh]:
     """A scanned plant as cards with pictures of its twigs, and a trunk. Level 0 is the most detailed of three."""
+    if name == "GrassPatch":
+        return _grass_patch(level)
     scan = _scan(name)
     corners, uvs = scan[f"cards{level}"], scan[f"uvs{level}"]
     height = plant_height_m(name)
@@ -159,6 +184,108 @@ def solid(name: str) -> List[Mesh]:
     return [Mesh(name, scan["positions"], scan["normals"], [scan["uvs"]], scan["triangles"])]
 
 
+# --- Houses -----------------------------------------------------------------
+
+_FOUNDATION_M = 1.5  # walls start this far below the lowest corner's ground
+_ROOF_PITCH = 0.45  # rise over run
+_TILE_M = {"RoofTiles": 2.4, "RoofMetal": 2.0, "RoofConcrete": 6.0, "Wall": 3.0}
+_WINDOW_TINT = 0.12
+
+
+class _Faces:
+    """Flat faces of one material. The second UV set's u holds how bright the face is."""
+
+    def __init__(self, material: str):
+        self.material, self.parts = material, []
+
+    def add(self, corners, along, tint: float) -> None:
+        """A convex face, counter-clockwise from outside. ``along`` is the direction the picture's u axis follows."""
+        corners, along = np.asarray(corners, float), _unit(np.asarray(along, float))
+        normal = _unit(np.cross(corners[1] - corners[0], corners[2] - corners[0]))
+        up = np.cross(normal, along)
+        uv = np.column_stack([corners @ along, corners @ up]) / _TILE_M[self.material]
+        n = len(corners)
+        self.parts.append(Mesh(self.material, corners, np.tile(normal, (n, 1)), [uv - np.floor(uv.min(axis=0)), np.tile([tint, 0.0], (n, 1))],
+                               np.array([[0, i, i + 1] for i in range(1, n - 1)])))
+
+
+def houses(terrain: Terrain) -> List[Mesh]:
+    """Every building of the settlement, standing on the ground."""
+    faces = {name: _Faces(name) for name in _TILE_M}
+    up = np.array([0, 0, 1.0])
+    for b in terrain.settlement.buildings:
+        ground = terrain.height(b.corners[:, 0], b.corners[:, 1])
+        low, eaves = float(np.min(ground)) - _FOUNDATION_M, float(np.max(ground)) + b.height_m
+
+        def raised(points, z):
+            return np.column_stack([points, np.broadcast_to(z, len(points))])
+
+        n = len(b.corners)
+        wall = "RoofMetal" if b.roof_material == "RoofMetal" else "Wall"
+        for i in range(n):
+            p, q = b.corners[i], b.corners[(i + 1) % n]
+            side = np.append(q - p, 0.0)
+            length = float(np.linalg.norm(side))
+            faces[wall].add([[*p, low], [*q, low], [*q, eaves], [*p, eaves]], side, b.tint)
+            if wall == "Wall":  # windows, just outside the wall
+                out = np.cross(side / length, up) * 0.03
+                for k in range(int(length // 3.0)):
+                    for floor in range(int(b.height_m // 3.0)):
+                        middle = np.array([*p, eaves - 1.6 - 3.0 * floor]) + side * (k + 0.5) / int(length // 3.0) + out
+                        across, tall = side / length * 0.55, up * 0.65
+                        faces["Wall"].add([middle - across - tall, middle + across - tall, middle + across + tall, middle - across + tall],
+                                          side, _WINDOW_TINT)
+
+        roof = faces[b.roof_material]
+        if b.roof == "flat":
+            _flat_roof(roof, raised(b.corners, eaves), b.tint)
+            continue
+        corners = b.corners if np.linalg.norm(b.corners[1] - b.corners[0]) >= np.linalg.norm(b.corners[2] - b.corners[1]) else np.roll(b.corners, -1, axis=0)
+        long, short = _unit(corners[1] - corners[0]), _unit(corners[3] - corners[0])
+        half_long, half_short = (np.linalg.norm(corners[k] - corners[0]) / 2 for k in (1, 3))
+        middle = corners.mean(axis=0)
+        reach_long, reach_short = half_long + OVERHANG_M, half_short + OVERHANG_M
+        edge, top = eaves - _ROOF_PITCH * OVERHANG_M, eaves + _ROOF_PITCH * half_short
+        ridge = max(reach_long - reach_short, 0.0) if b.roof == "hip" else reach_long
+
+        def at(u, v, z):
+            return np.array([*(middle + u * long + v * short), z])
+
+        south_west, south_east, north_east, north_west = (at(u * reach_long, v * reach_short, edge) for u, v in ((-1, -1), (1, -1), (1, 1), (-1, 1)))
+        west, east = at(-ridge, 0, top), at(ridge, 0, top)
+        along = np.append(long, 0.0)
+        roof.add([south_west, south_east, east, west] if ridge else [south_west, south_east, east], along, b.tint)
+        roof.add([north_east, north_west, west, east] if ridge else [north_east, north_west, west], -along, b.tint)
+        if b.roof == "hip":
+            sideways = np.append(short, 0.0)
+            roof.add([south_east, north_east, east], sideways, b.tint)
+            roof.add([north_west, south_west, west], -sideways, b.tint)
+        else:
+            for sign in (1, -1):
+                foot = [at(sign * half_long, -sign * half_short, eaves), at(sign * half_long, sign * half_short, eaves), at(sign * half_long, 0, top)]
+                faces[wall].add(foot, foot[1] - foot[0], b.tint)
+    return [merge(f.parts) for f in faces.values() if f.parts]
+
+
+def _flat_roof(roof: _Faces, corners: np.ndarray, tint: float) -> None:
+    """Any simple outline, cut into triangles one ear at a time."""
+    left = list(range(len(corners)))
+
+    def area(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    while len(left) > 2:
+        for i in range(len(left)):
+            a, b, c = (corners[left[(i + k) % len(left)]] for k in (-1, 0, 1))
+            others = (corners[j] for j in left if j not in (left[i - 1], left[i], left[(i + 1) % len(left)]))
+            if area(a, b, c) > 0 and not any(min(area(a, b, p), area(b, c, p), area(c, a, p)) >= 0 for p in others):
+                roof.add([a, b, c], [1.0, 0, 0], tint)
+                del left[i]
+                break
+        else:
+            return  # an outline that crosses itself
+
+
 # --- Fire and smoke ---------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -175,28 +302,58 @@ class FlameCard:
     mirrored: bool
 
 
-def flame_model(height_m: float) -> str:
-    """The model whose flames are closest to this high."""
-    return flame_model_name(min(FLAME_HEIGHTS_M, key=lambda h: abs(np.log(h / height_m))))
+@dataclass(frozen=True)
+class FlameModel:
+    """Flames of one typical height, filling a square or standing in a line."""
+
+    height_m: float
+    in_line: bool = False
+
+    @property
+    def name(self) -> str:
+        return f"SM_LustraFlame{'Line' if self.in_line else ''}{self.height_m * 100:.0f}cm"
+
+    @property
+    def cards(self) -> List[FlameCard]:
+        """The pictures it is made of. lustra.sim.fire_mask uses the same list."""
+        return _line_cards(self.height_m) if self.in_line else _block_cards(self.height_m)
 
 
-def flame_model_name(height_m: float) -> str:
-    return f"SM_LustraFlame{height_m * 100:.0f}cm"
+FLAME_MODELS = (*(FlameModel(h) for h in FLAME_HEIGHTS_M), *(FlameModel(h, in_line=True) for h in FLAME_LINE_HEIGHTS_M))
 
 
-def flame_model_height_m(name: str) -> float:
-    return float(name.removeprefix("SM_LustraFlame").removesuffix("cm")) / 100.0
+def flame_model(block: FlameBlock) -> Tuple[FlameModel, float, float]:
+    """The model for a block, and how much to stretch it along its x axis and upwards."""
+    in_line = block.line_m is not None
+    model = min((m for m in FLAME_MODELS if m.in_line == in_line), key=lambda m: abs(np.log(m.height_m / block.height_m)))
+    return model, block.line_m / FLAME_LINE_M if in_line else 1.0, block.height_m / model.height_m
 
 
 @lru_cache(maxsize=None)
-def flame_cards(model_height_m: float) -> List[FlameCard]:
-    """The pictures in one block of flames. lustra.sim.fire_mask uses the same list."""
+def _line_cards(model_height_m: float) -> List[FlameCard]:
+    """Overlapping flames along the x axis, and lower ones behind them (-y) where the grass burns out."""
+    rng = np.random.default_rng(1000 + int(model_height_m * 10))
+    cards = []
+    for spacing, back, tall in ((0.6, 0.0, 1.0), (0.9, 0.9, 0.55)):
+        count = int(round(FLAME_LINE_M / spacing))
+        for k in range(count):
+            height = model_height_m / 0.85 * tall * float(rng.uniform(0.7, 1.15))
+            cards.append(FlameCard(
+                (k + 0.5 + float(rng.uniform(-0.3, 0.3))) * FLAME_LINE_M / count - FLAME_LINE_M / 2,
+                -back + float(rng.uniform(-0.25, 0.25)), height * float(rng.uniform(0.9, 1.3)), -0.05 * height, height,
+                float(rng.random()), int(rng.integers(FLAME_VARIANTS)), bool(rng.random() < 0.5)))
+    return cards
+
+
+@lru_cache(maxsize=None)
+def _block_cards(model_height_m: float) -> List[FlameCard]:
     rng = np.random.default_rng(int(model_height_m * 10))
     # Flames fill about 85 % of their picture, which is twice as high as it is wide.
     # Low flames in grass and scrub form a wider, more ragged front.
     typical_height = model_height_m / 0.85
     typical_width = typical_height / 2 * float(np.interp(model_height_m, [2.0, 8.0], [2.0, 1.2]))
-    count = int(np.clip(np.ceil(1.8 * (FLAME_BLOCK_M / typical_width) ** 2), 2, 14))
+    crowding = float(np.interp(model_height_m, [4.0, 10.0], [3.0, 1.8]))
+    count = int(np.clip(np.ceil(crowding * (FLAME_BLOCK_M / typical_width) ** 2), 2, 14))
     cards = []
     for k in range(count):
         # A sequence that fills a square evenly without lining up in rows (R2, Roberts 2018).
@@ -231,9 +388,9 @@ def _pictures(centers, widths, heights, bottoms, extra: np.ndarray, material: st
     )
 
 
-def flames(model_height_m: float) -> List[Mesh]:
-    cards = flame_cards(model_height_m)
-    frames_per_s = flame_frames_per_s(model_height_m)
+def flames(model: FlameModel) -> List[Mesh]:
+    cards = model.cards
+    frames_per_s = flame_frames_per_s(model.height_m)
     mesh = _pictures([(c.x, c.y, 0) for c in cards], [c.width for c in cards], [c.height for c in cards],
                      [c.bottom for c in cards], np.array([(c.phase, c.variant + frames_per_s / 100) for c in cards]), "Flame")
     mirrored = np.repeat([c.mirrored for c in cards], 4)
@@ -278,20 +435,23 @@ def clock(cells: int) -> List[Mesh]:
 def all_models(terrain: Terrain) -> Dict[str, List[Mesh]]:
     models: Dict[str, List[Mesh]] = {name: [tile] for name, tile in ground_tiles(terrain).items()}
     models["SM_LustraFarGround"] = [far_ground(terrain)]
+    if terrain.settlement is not None:
+        models["SM_LustraHouses"] = houses(terrain)
     for name in PLANTS:
         for level in range(3):
             models[f"SM_Lustra{name}_LOD{level}"] = plant(name, level)
     for name in SOLIDS:
         models[f"SM_Lustra{name}"] = solid(name)
-    for height in FLAME_HEIGHTS_M:
-        models[flame_model_name(height)] = flames(height)
+    for model in FLAME_MODELS:
+        models[model.name] = flames(model)
     models["SM_LustraSmoke"] = smoke()
     return models
 
 
 # Material name -> texture files in izmir_map, for the materials that are a plain surface.
 SURFACE_TEXTURES: Dict[str, Optional[str]] = {
-    **{name: f"plants/{name}.png" for name in PLANTS}, **{name: f"plants/{name}.jpg" for name in SOLIDS},
+    **{name: f"plants/{name}.png" for name in PLANTS if name != "GrassPatch"}, **{name: f"plants/{name}.jpg" for name in SOLIDS},
+    "RoofTiles": "roof_tiles.jpg", "RoofMetal": "roof_metal.jpg", "RoofConcrete": "roof_concrete.jpg", "Wall": "wall.jpg",
     "PineBark": "pine_bark.jpg", "Flame": "flame.png", "Smoke": "smoke.png",
     "Clock": None,
     "Ground": None, "FarGround": None,

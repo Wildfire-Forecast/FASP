@@ -21,6 +21,7 @@ from .glb import build_glb
 from .layout import FLAME_COLUMNS, FLAME_FRAMES, FLAME_VARIANTS, SMOKE_LIFE_S
 from .models import SURFACE_TEXTURES, TEXTURE_DIR, all_models, clock, plant_height_m
 from .plants import place_plants
+from .settlement import EDGE_RANGE_M
 from .terrain import BARE, BUILT, FAR_HALF_SIZE_M, FOREST, SHRUB, load_izmir
 
 
@@ -29,6 +30,10 @@ def ground_weights(terrain) -> np.ndarray:
     cover = terrain.cover[:-1, :-1]
     litter = np.isin(cover, (FOREST,)) + 0.35 * (cover == SHRUB)
     soil = np.isin(cover, (BARE, BUILT)) + 0.2 * (cover == SHRUB)
+    if terrain.settlement is not None:  # trodden ground around the houses
+        line = (np.arange(cover.shape[0]) + 0.5) * terrain.cell_m - terrain.half_size_m
+        yard = terrain.settlement.on_building(*np.meshgrid(line, line), margin_m=5.0)
+        litter, soil = np.where(yard, 0.0, litter), np.where(yard, 0.7, soil)
     grass = np.clip(1.0 - litter - soil, 0, 1)
     weights = cv2.GaussianBlur(np.dstack([soil, grass, litter]).astype(np.float32), (0, 0), 0.7)
     return np.round(255 * weights[::-1]).astype(np.uint8)
@@ -43,6 +48,7 @@ def export(output_dir: str) -> None:
         with open(os.path.join(output_dir, f"{name}.glb"), "wb") as f:
             f.write(build_glb(name, meshes))
     cv2.imwrite(os.path.join(output_dir, "ground_weights.png"), ground_weights(terrain))
+    cv2.imwrite(os.path.join(output_dir, "roads.png"), terrain.settlement.road_picture())
     counts = {}
     for name, plants in place_plants(terrain).items():
         rows = np.column_stack([plants.positions, np.degrees(plants.yaws_rad), plants.scales]).astype("<f4")
@@ -66,6 +72,7 @@ def export(output_dir: str) -> None:
                 "width_px": camera.depth_width, "height_px": camera.height, "focal_px": camera.focal_px,
             },
             "half_size_m": terrain.half_size_m,
+            "road_edge_range_m": EDGE_RANGE_M,
             "far_half_size_m": FAR_HALF_SIZE_M,
         }, f, indent=1)
     print(f"Wrote {len(models)} models and {sum(counts.values())} plants to {output_dir}: {counts}")

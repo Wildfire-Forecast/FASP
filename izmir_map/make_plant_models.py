@@ -6,7 +6,8 @@ Needs Blender's Python module (pip install bpy) and downloads about 900 MB into 
 The scans have up to two million triangles each. Every plant is split into clumps of
 twigs, each clump is photographed from two sides, and the pictures are put on flat cards
 where the clump was. Writes plants/NAME.npz (the cards, at three levels of detail) and
-plants/NAME.png (their pictures), and the ground pictures.
+plants/NAME.png (their pictures), and the pictures of the ground, roads and houses.
+make_pines.py makes the pines.
 """
 
 import json
@@ -23,23 +24,16 @@ from mathutils import Matrix
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUT = os.path.join(HERE, "plants")
 
-# name: (Poly Haven asset, object, clumps in the detailed and the middle level, atlas size, has a trunk)
+# name: (Poly Haven asset, object, clumps in the detailed and the middle level, atlas size)
 PLANTS = {
-    "PineTall0": ("pine_tree_01", "pine_tree_01_a_LOD2", (56, 16), 2048, True),
-    "PineTall1": ("pine_tree_01", "pine_tree_01_b_LOD2", (56, 16), 2048, True),
-    "PineTall2": ("pine_tree_01", "pine_tree_01_c_LOD2", (56, 16), 2048, True),
-    "PineYoung0": ("pine_sapling_medium", "pine_sapling_medium_a_LOD2", (48, 14), 2048, True),
-    "PineYoung1": ("pine_sapling_medium", "pine_sapling_medium_b_LOD2", (48, 14), 2048, True),
-    "PineYoung2": ("pine_sapling_medium", "pine_sapling_medium_c_LOD2", (48, 14), 2048, True),
-    "Shrub0": ("searsia_lucida", "searsia_lucida_a_LOD1", (14, 5), 1024, False),
-    "Shrub1": ("searsia_lucida", "searsia_lucida_c_LOD1", (14, 5), 1024, False),
-    "Shrub2": ("searsia_burchellii", "searsia_burchellii_medium_LOD1", (18, 6), 1024, False),
-    "DryBush": ("wild_rooibos_bush", "wild_rooibos_bush_a", (8, 3), 1024, False),
-    "GrassTuft": ("grass_medium_02", "grass_medium_02_e", (2, 1), 512, False),
+    "Shrub0": ("searsia_lucida", "searsia_lucida_a_LOD1", (14, 5), 1024),
+    "Shrub1": ("searsia_lucida", "searsia_lucida_c_LOD1", (14, 5), 1024),
+    "Shrub2": ("searsia_burchellii", "searsia_burchellii_medium_LOD1", (18, 6), 1024),
+    "DryBush": ("wild_rooibos_bush", "wild_rooibos_bush_a", (8, 3), 1024),
+    "GrassTuft": ("grass_medium_02", "grass_medium_02_e", (2, 1), 512),
 }
-# Turkish red pine and the shrubs around Izmir are a lighter green than the scanned kinds (blue, green, red).
+# The shrubs around Izmir are a lighter green than the scanned kinds (blue, green, red).
 LEAF_GAINS = {
-    **{f"Pine{size}{i}": (1.05, 1.5, 1.35) for size in ("Tall", "Young") for i in range(3)},
     "Shrub0": (1.0, 1.15, 1.05), "Shrub1": (1.0, 1.15, 1.05), "Shrub2": (1.1, 1.4, 1.25), "DryBush": (1.5, 1.6, 1.6),
 }
 # name: (Poly Haven asset, object, triangles to keep)
@@ -47,7 +41,12 @@ SOLIDS = {
     "Rock": ("namaqualand_boulder_03", "namaqualand_boulder_03_LOD3", 700),
     "FallenTrunk": ("dead_tree_trunk_02", "dead_tree_trunk_02_LOD3", 900),
 }
-GROUND = {"ground_litter": "forrest_ground_03", "ground_grass": "grass_ground", "ground_soil": "dry_ground_rocks"}
+GROUND = {
+    "ground_litter": "forrest_ground_03", "ground_grass": "withered_grass", "ground_soil": "dry_ground_rocks", "road_paved": "asphalt_04",
+    "roof_tiles": "clay_roof_tiles_03", "roof_metal": "corrugated_iron_02", "roof_concrete": "concrete_wall_008", "wall": "plastered_wall",
+}
+# Brighter or darker than the pictures, and more yellow (blue, green, red).
+GROUND_GAINS = {"ground_grass": (0.72, 0.98, 1.02), "roof_metal": (1.7, 1.7, 1.7), "wall": (1.2, 1.25, 1.27), "ground_litter": (0.68, 0.70, 0.72)}
 
 
 def fetch(url, path):
@@ -88,14 +87,9 @@ def read_scan(path, object_name):
     mesh.vertices.foreach_get("co", points)
     turn = np.array(source.matrix_world.to_3x3(), np.float32)
     points = points.reshape(-1, 3) @ turn.T
-    if mesh.uv_layers.active:
-        uv = np.empty(len(mesh.loops) * 2, np.float32)
-        mesh.uv_layers.active.data.foreach_get("uv", uv)
-        uv = uv.reshape(-1, 2)
-    else:  # the smaller pines keep them as plain vectors
-        uv = np.empty(len(mesh.loops) * 3, np.float32)
-        mesh.attributes["UVMap"].data.foreach_get("vector", uv)
-        uv = uv.reshape(-1, 3)[:, :2]
+    uv = np.empty(len(mesh.loops) * 2, np.float32)
+    mesh.uv_layers.active.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2)
 
     pictures = []
     for m in mesh.materials:
@@ -104,8 +98,7 @@ def read_scan(path, object_name):
         def named(*parts):
             return next((bpy.path.abspath(i.filepath) for part in parts for i in images if part in i.filepath), None)
 
-        trunk = "_" + object_name.split("_")[3] + "_diff_" if m and "_trunk_" in m.name else "_diff_"
-        pictures.append((named("_dry_diff_", trunk, "_diff_"), named("_alpha_"), m.name if m else ""))
+        pictures.append((named("_dry_diff_", "_diff_"), named("_alpha_"), m.name if m else ""))
     return points[vertices].reshape(n, 3, 3), uv[loops].reshape(n, 3, 2), material, pictures
 
 
@@ -232,23 +225,6 @@ def views(points, whole):
 
 # --- One plant --------------------------------------------------------------
 
-def trunk_line(corners, is_bark):
-    """Middle and radius of the trunk every 1.2 m, found by following the bark up from the ground."""
-    points = corners[is_bark].reshape(-1, 3)
-    top = points[:, 2].max()
-    low = points[points[:, 2] < 0.4]
-    middle, radius = np.median(low[:, :2], axis=0), 0.35
-    rows = []
-    for z in np.arange(0.2, top * 0.9, 1.2):
-        near = points[(np.abs(points[:, 2] - z) < 0.25)]
-        near = near[np.hypot(*(near[:, :2] - middle).T) < max(1.5 * radius, 0.12)]
-        if len(near) > 8:
-            middle = near[:, :2].mean(axis=0)
-            radius = min(radius, float(np.median(np.hypot(*(near[:, :2] - middle).T))))
-        rows.append((*middle, z, radius))
-    return np.array(rows, np.float32)
-
-
 def freshen(atlas, gains):
     """Recolour the leaves, but not the twigs. Leaves have more green than their red and blue suggest."""
     blue, green, red = (atlas[..., k].astype(np.float32) for k in range(3))
@@ -258,19 +234,12 @@ def freshen(atlas, gains):
 
 
 def make(name, work_dir):
-    asset, object_name, counts, atlas_size, has_trunk = PLANTS[name]
+    asset, object_name, counts, atlas_size = PLANTS[name]
     corners, uvs, material, pictures = read_scan(download_model(asset, work_dir), object_name)
     corners = corners - [*np.median(corners[corners[:, :, 2].min(axis=1) < corners[..., 2].min() + 0.15].reshape(-1, 3)[:, :2], axis=0), 0]
     rng = np.random.default_rng(1)
     result = {"height_m": np.float32(np.percentile(corners[..., 2], 99.95))}
-    leafy = np.ones(len(corners), bool)
     centers = corners.mean(axis=1)
-    if has_trunk:
-        is_bark = np.array(["twig" not in p[2] and "dead" not in p[2] for p in pictures])[material]
-        line = trunk_line(corners, is_bark)
-        result["trunk"] = line
-        at = np.array([np.interp(centers[:, 2], line[:, 2], line[:, k]) for k in (0, 1, 3)])
-        leafy = ~(is_bark & (np.hypot(centers[:, 0] - at[0], centers[:, 1] - at[1]) < 2.2 * at[2] + 0.05))
 
     studio = Studio(pictures)
     pictures_needed = 2 * sum(counts) + 4
@@ -280,12 +249,10 @@ def make(name, work_dir):
     cell = 0
     for level, count in enumerate((*counts, 1)):
         whole = level == 2
-        chosen = np.ones(len(corners), bool) if whole else leafy
-        index = np.flatnonzero(chosen)
-        label = np.zeros(len(index), np.int32) if count == 1 else clumps(centers[index], count, rng)
+        label = np.zeros(len(corners), np.int32) if count == 1 else clumps(centers, count, rng)
         cards, places = [], []
         for k in range(count):
-            mine = index[label == k]
+            mine = np.flatnonzero(label == k)
             if len(mine) < 3:
                 continue
             points = corners[mine].reshape(-1, 3)
@@ -361,15 +328,11 @@ def make_solid(name, work_dir):
 
 def make_ground(work_dir):
     for name, asset in GROUND.items():
-        entry = files_of(asset)["Diffuse"]["2k"]["jpg"]
+        entry = files_of(asset)["Diffuse"]["2k" if name.startswith("ground") else "1k"]["jpg"]
         path = os.path.join(work_dir, asset, "Diffuse.jpg")
         fetch(entry["url"], path)
         image = cv2.imread(path)
-        if name == "ground_grass":  # by August the grass around Izmir is straw-coloured
-            grey = image.mean(axis=2, keepdims=True)
-            image = (grey * [0.95, 1.36, 1.62] * 0.8 + image * 0.25).clip(0, 255).astype(np.uint8)
-        if name == "ground_litter":  # fallen pine needles are browner than this scan's soil
-            image = (image * [0.68, 0.70, 0.72]).astype(np.uint8)
+        image = (image * GROUND_GAINS.get(name, (1, 1, 1))).clip(0, 255).astype(np.uint8)
         cv2.imwrite(os.path.join(HERE, f"{name}.jpg"), image, [cv2.IMWRITE_JPEG_QUALITY, 88])
     bark = os.path.join(os.path.dirname(download_model("pine_tree_01", work_dir)), "textures", "pine_tree_01_bark_diff_1k.png")
     cv2.imwrite(os.path.join(HERE, "pine_bark.jpg"), cv2.imread(bark), [cv2.IMWRITE_JPEG_QUALITY, 88])

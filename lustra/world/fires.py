@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, Hashable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -43,6 +43,8 @@ XY = Tuple[float, float]
 IGNITION_RADIUS_M = 6.0
 # Fires are worked out this far ahead when they are lit.
 MAX_SPREAD_S = 3 * 3600.0
+# Low fires burn as a line that moves in steps of this many seconds.
+LINE_STEP_S = 4.0
 MAX_SLOPE_DEG = 20.0  # the uphill rule isn't tested on steeper ground
 
 # Share of the 10 m wind speed the head reaches.
@@ -85,13 +87,15 @@ class FlameBlock:
     position: Tuple[float, float, float]
     yaw_rad: float
     height_m: float
+    # A piece of a burning line this long instead, along the model's x axis, with the burnt side towards its -y.
+    line_m: Optional[float] = None
 
 
 @dataclass(frozen=True)
 class BurningScene:
     """Everything of the fires that should be standing in the level at one moment."""
 
-    flames: Dict[Tuple[int, int], FlameBlock]
+    flames: Dict[Hashable, FlameBlock]  # blocks by (row, column), pieces of a line by (row, column, "line")
     smoke: Dict[Tuple[int, int], Tuple[float, float, float]]
     scorched: Dict[Tuple[int, int], Tuple[float, float, float]]
 
@@ -117,16 +121,23 @@ class Fires:
         self._ends_s = arrival_s + flaming_s
         self._seed = seed
 
-        x, y = self._centers()
-        cover, canopy = terrain.cover_at(x, y), terrain.canopy_at(x, y)
+        cover = terrain.cover[:-1, :-1]
+        canopy = terrain.canopy_at(*self._centers())
         rng = np.random.default_rng(seed)
         height = np.select([cover == FOREST, cover == SHRUB], [1.4 * canopy, 4.0], 2.0)
+        height[cover == BARE] = 0.8
         self._flame_height_m = height * rng.uniform(0.8, 1.2, height.shape)
 
-        self._flame_start, self._flame_end = self._blocks(FLAME_BLOCK_M)
-        self._smoke_start, self._smoke_end = self._blocks(SMOKE_BLOCK_M)
-        k = self._per_block(SCORCH_BLOCK_M)
-        self._scorch_at = self._grouped(arrival_s, k).max(axis=(1, 3))
+        # Grass burns out within seconds, so its flames stand in a thin line. Elsewhere they fill the blocks.
+        self._in_line = np.isin(cover, (GRASS, BARE)) & np.isfinite(flaming_s)
+        self._flame_start, self._flame_end = self._blocks(FLAME_BLOCK_M, ~self._in_line)
+        k = self._per_block(FLAME_BLOCK_M)
+        self._block_arrival = self._grouped(arrival_s, k).mean(axis=(1, 3))
+        self._smoke_start, self._smoke_end = self._blocks(SMOKE_BLOCK_M, np.isfinite(arrival_s))
+        groups = self._grouped(arrival_s, self._per_block(SCORCH_BLOCK_M))
+        burns = np.isfinite(groups)
+        # Fire goes around houses, and the ground beside them is burnt all the same.
+        self._scorch_at = np.where(burns.mean(axis=(1, 3)) >= 0.5, np.where(burns, groups, -np.inf).max(axis=(1, 3)), np.inf)
 
     @classmethod
     def static(cls, specs, terrain: Terrain, wind: Wind, seed: int = 0) -> "Fires":
@@ -162,6 +173,7 @@ class Fires:
                 random.Random(f"{self._seed}/{r}/{c}").uniform(0, 2 * math.pi),
                 float(np.max(self._flame_height_m[cells])),
             )
+        flames.update(self._lines(LINE_STEP_S * math.floor(elapsed_s / LINE_STEP_S), near_xy, flame_range_m))
         smoke = {
             (r, c): self._ground_point(r, c, SMOKE_BLOCK_M)
             for r, c in self._active(self._smoke_start, self._smoke_end, elapsed_s, near_xy, SMOKE_BLOCK_M, smoke_range_m)
@@ -172,6 +184,45 @@ class Fires:
                                      SCORCH_BLOCK_M, flame_range_m)
         }
         return BurningScene(flames, smoke, scorched)
+
+    def _lines(self, at_s: float, near_xy: XY, range_m: float) -> Dict[Tuple[int, int, str], FlameBlock]:
+        """Where the edge of the fire runs through grass, cut into pieces that join up.
+
+        The edge is the contour of the arrival times. Between four neighbouring blocks' middles
+        it is a straight piece, whose ends lie on the lines between the middles.
+        """
+        a = self._block_arrival
+        corners = np.stack([a[:-1, :-1], a[:-1, 1:], a[1:, 1:], a[1:, :-1]])  # around the square
+        crossed = np.isfinite(corners).all(axis=0) & (corners.min(axis=0) <= at_s) & (at_s < corners.max(axis=0))
+        k = self._per_block(FLAME_BLOCK_M)
+        pieces = {}
+        for r, c in zip(*(i.tolist() for i in np.nonzero(crossed))):
+            times = corners[:, r, c]
+            x0, y0 = ((i + 0.5) * FLAME_BLOCK_M - self.terrain.half_size_m for i in (c, r))
+            square = np.array([[0, 0], [1, 0], [1, 1], [0, 1.0]]) * FLAME_BLOCK_M + [x0, y0]
+            if math.dist(square[0], near_xy) > range_m:
+                continue
+            ends = []
+            for i in range(4):
+                j = (i + 1) % 4
+                if (times[i] <= at_s) != (times[j] <= at_s):
+                    share = (at_s - times[i]) / (times[j] - times[i])
+                    ends.append(square[i] + share * (square[j] - square[i]))
+            burnt = square[times <= at_s].mean(axis=0) - square[times > at_s].mean(axis=0)
+            for n in range(0, len(ends), 2):  # two pieces where the fire crosses a square twice
+                start, end = ends[n:n + 2]
+                middle, along = (start + end) / 2, end - start
+                cell = tuple(np.clip(((middle[::-1] + self.terrain.half_size_m) / self.cell_m).astype(int), 0, self._cells - 1))
+                length = float(np.hypot(*along))
+                if length < 0.5 or not self._in_line[cell]:
+                    continue
+                if along[0] * burnt[1] - along[1] * burnt[0] > 0:  # keep the burnt side on the right
+                    along = -along
+                block = self.owner[r * k:(r + 2) * k, c * k:(c + 2) * k]
+                pieces[(r, c, "line") if n == 0 else (r, c, "line2")] = FlameBlock(
+                    int(block.max()), (float(middle[0]), float(middle[1]), self.terrain.height(*middle)),
+                    math.atan2(along[1], along[0]), float(self._flame_height_m[cell]), length)
+        return pieces
 
     def truth(self, elapsed_s: float) -> List[FireTruth]:
         truths = []
@@ -202,11 +253,11 @@ class Fires:
         n = grid.shape[0] // k
         return grid.reshape(n, k, n, k)
 
-    def _blocks(self, block_m: float):
-        """When each block's first cell lights and its last cell goes out."""
+    def _blocks(self, block_m: float, included: np.ndarray):
+        """When each block's first included cell lights and its last one goes out."""
         k = self._per_block(block_m)
-        ends = np.where(np.isfinite(self.arrival_s), self._ends_s, -np.inf)
-        return self._grouped(self.arrival_s, k).min(axis=(1, 3)), self._grouped(ends, k).max(axis=(1, 3))
+        ends = np.where(np.isfinite(self.arrival_s) & included, self._ends_s, -np.inf)
+        return self._grouped(np.where(included, self.arrival_s, np.inf), k).min(axis=(1, 3)), self._grouped(ends, k).max(axis=(1, 3))
 
     def _active(self, start, end, elapsed_s, near_xy, block_m, range_m):
         rows, cols = np.nonzero((start <= elapsed_s) & (elapsed_s < end))

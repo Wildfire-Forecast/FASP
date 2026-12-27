@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from ..prediction.terrain import TerrainSample, slope_and_aspect
+from .settlement import Settlement, load_settlement
 
 # Pine forest about 3.5 km south-west of the Dokuz Eylul University Tinaztepe campus.
 ORIGIN_LAT, ORIGIN_LON = 38.3414, 27.1911
@@ -30,19 +31,21 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.
 BARE, GRASS, SHRUB, FOREST, BUILT = range(5)
 _WORLDCOVER_CLASS = {10: SHRUB, 20: SHRUB, 30: GRASS, 40: GRASS, 50: BUILT, 60: BARE, 80: BARE, 90: GRASS}
 MIN_TREE_HEIGHT_M = 3.0
-# 8-bit red in photo.png above which open ground counts as bare.
-BARE_RED = 118
+# 8-bit red in photo.png above which open ground counts as bare. Dry grass reaches about 130.
+BARE_RED = 135
 
 
 class Terrain:
     """Grids are indexed [row, col] from the south-west corner: row grows northwards, col eastwards."""
 
-    def __init__(self, heights_m: np.ndarray, canopy_m: np.ndarray, cover: np.ndarray, cell_m: float = CELL_M):
+    def __init__(self, heights_m: np.ndarray, canopy_m: np.ndarray, cover: np.ndarray, cell_m: float = CELL_M,
+                 settlement: Optional[Settlement] = None):
         """Heights and the rest are given at the grid's points, cell_m apart, centred on the origin."""
         self.cell_m = float(cell_m)
         self.half_size_m = (heights_m.shape[0] - 1) * self.cell_m / 2.0
         self.canopy_m = canopy_m
         self.cover = cover
+        self.settlement = settlement  # roads and buildings, if there are any
         self._heights = heights_m.astype(np.float64)
         self.origin_elevation_m = float(self._sample(0.0, 0.0))
         self._heights = self._heights - self.origin_elevation_m
@@ -139,10 +142,16 @@ def load_izmir() -> Terrain:
     # and where the firebreaks through the forest are.
     cover[(canopy >= MIN_TREE_HEIGHT_M) & (cover != BUILT)] = FOREST
     cover[(worldcover == 10) & (canopy < 0.5)] = GRASS
-    # Bright ground without trees is a track, a firebreak or bare soil.
+    # Very bright ground without trees is bare soil.
     red = cv2.resize(_read("photo.png")[..., 2], cover.shape[::-1], interpolation=cv2.INTER_LINEAR)
     cover[(red > BARE_RED) & (cover == GRASS)] = BARE
-    return Terrain(_read("elevation_dm.png") / 10.0, canopy, cover)
+    settlement = load_settlement(os.path.join(DATA_DIR, "settlement.json"), HALF_SIZE_M)
+    line = np.arange(cover.shape[0]) * CELL_M - HALF_SIZE_M
+    x, y = np.meshgrid(line, line)
+    for paved in (False, True):
+        cover[settlement.on_road(x, y, paved)] = BARE  # fire crosses roads, but slowly
+    cover[settlement.on_building(x, y, margin_m=2.0)] = BUILT
+    return Terrain(_read("elevation_dm.png") / 10.0, canopy, cover, settlement=settlement)
 
 
 def flat(half_size_m: float = 400.0, cell_m: float = CELL_M, cover: int = GRASS) -> Terrain:

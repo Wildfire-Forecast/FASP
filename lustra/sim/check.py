@@ -193,18 +193,19 @@ def check_places(sim: UnrealSim, labeller: Labeller, terrain: Terrain, output_di
         # Sunlit straw has the colour of flames too, so only count what the flames change.
         sim.show(dataclasses.replace(scene, flames={}), time_limit_s=600.0)
         time.sleep(1.0)
-        without = brightness(sim.capture(*look).left_bgr)
+        without = sim.capture(*look).left_bgr
         sim.show(scene, time_limit_s=600.0)
         time.sleep(1.0)
         frame = sim.capture(*look)
         labels = sim.label(labeller, frame)
         columns.append((frame, labels))
-        match = overlap(labels.flames, looks_like_flame(frame.left_bgr) & (np.abs(brightness(frame.left_bgr) - without) > 25))
+        changed = np.abs(np.subtract(*(cv2.GaussianBlur(p, (0, 0), 1).astype(int) for p in (frame.left_bgr, without)))).max(axis=2) > 25
+        match = overlap(labels.flames, looks_like_flame(frame.left_bgr) & changed)
         ok = match > 0.5
         all_ok &= ok
         print(f"{'PASS' if ok else 'FAIL'}  grass fire {picture_number + 1}: {sum(b.line_m is not None for b in scene.flames.values())} pieces of a line, "
               f"flame labels overlap with the picture {match:.0%}")
-    cv2.imwrite(os.path.join(output_dir, "places.jpg"), np.hstack([draw_labels(f.left_bgr, l)[:2 * len(f.left_bgr)] for f, l in columns]))
+    cv2.imwrite(os.path.join(output_dir, "places.jpg"), np.hstack([draw_labels(f.left_bgr, l) for f, l in columns]))
     return all_ok
 
 

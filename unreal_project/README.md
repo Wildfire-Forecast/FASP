@@ -105,7 +105,7 @@ If it is interrupted, or you want more pictures later, run it again and it goes 
 After changing the map, the fires or the labels, delete or rename the folder first,
 because old and new pictures would otherwise mix.
 
-- Each scene has its own fire (2 to 60 minutes old), wind and smoke. One in eight has no fire.
+- Each scene has its own fire (2 to 60 minutes old), wind and smoke. One in eight has no fire, and about one in eight looks at houses without a fire.
 - Each picture has its own view (35 to 120 m above the ground, looking 25 to 88 degrees
   down), daytime sun and haze (one can see 1 to 20 km).
 - `train`, `val` and `test` come from different parts of the map, at least 300 m apart.

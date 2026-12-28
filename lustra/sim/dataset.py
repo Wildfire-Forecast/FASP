@@ -42,7 +42,8 @@ from .labels import FUELS, Labeller, Labels
 
 IGNORE = 255
 # West, east, south and north edge in metres. Between two areas lie 300 m that no picture shows from nearby.
-AREAS = {"train": (-2000, 600, -2000, 2000), "val": (900, 2000, 150, 2000), "test": (900, 2000, -2000, -150)}
+# The houses are in the north, so the south-east is for validation: it is the one area without any.
+AREAS = {"train": (-2000, 600, -2000, 2000), "val": (900, 2000, -2000, -150), "test": (900, 2000, 150, 2000)}
 SPLITS = ("train", "val", "test", "train", "train", "train", "train")  # one per scene, repeating
 PICTURES_PER_SCENE = 8
 
@@ -69,6 +70,7 @@ class SceneSpec:
     age_s: float
     focus_xy: Tuple[float, float]
     scene: BurningScene
+    spread_m: float = 250.0  # how far from the focus the camera may look, if not at a fire
 
 
 def in_area(split: str, x, y, margin_m: float = 0.0):
@@ -81,6 +83,13 @@ def make_scene(number: int, terrain: Terrain, seed: int) -> SceneSpec:
     rng = np.random.default_rng([seed, number])
     split = SPLITS[number % len(SPLITS)]
     west, east, south, north = AREAS[split]
+    if number % 8 == 2 and terrain.settlement is not None:
+        # Red roofs, bright walls and roads without any fire, because a model could take them for one.
+        middles = [tuple(map(float, b.corners.mean(axis=0))) for b in terrain.settlement.buildings]
+        middles = [m for m in middles if in_area(split, *m, margin_m=150.0)]
+        if middles:
+            wind = Wind(float(rng.uniform(2.0, 8.0)), float(rng.uniform(0.0, 360.0)))
+            return SceneSpec(split, wind, 0.0, middles[rng.integers(len(middles))], BurningScene({}, {}, {}), spread_m=40.0)
     for _ in range(MAX_TRIES):
         start = (float(rng.uniform(west + 200, east - 200)), float(rng.uniform(south + 200, north - 200)))
         wind = Wind(float(rng.uniform(2.0, 8.0)), float(rng.uniform(0.0, 360.0)))
@@ -103,7 +112,7 @@ def pick_view(rng, spec: SceneSpec, terrain: Terrain):
     kind = rng.choice(["flames", "burnt", "around"], p=[0.6, 0.2, 0.2])
     blocks = {"flames": [b.position for b in spec.scene.flames.values()], "burnt": [b.position for b in spec.scene.scorched.values()]}.get(kind, [])
     near = [p for p in blocks if math.dist(p[:2], spec.focus_xy) < 200.0]
-    x, y = near[rng.integers(len(near))][:2] if near else np.add(spec.focus_xy, rng.uniform(-250, 250, 2))
+    x, y = near[rng.integers(len(near))][:2] if near else np.add(spec.focus_xy, rng.uniform(-spec.spread_m, spec.spread_m, 2))
     height = math.exp(rng.uniform(*np.log(HEIGHTS_M)))
     down = math.radians(rng.uniform(*LOOK_DOWN_DEG))
     aside, heading = min(height / math.tan(down), MAX_ASIDE_M), rng.uniform(0, 2 * math.pi)

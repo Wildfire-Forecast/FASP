@@ -7,8 +7,9 @@ import numpy as np
 import pytest
 
 from lustra.sim import dataset
+from lustra.sim.check import FUEL_BGR
 from lustra.sim.dataset import AREAS, IGNORE, Recorder, draw_preview, flames_seen, in_area, label_images, make_scene, pick_sun
-from lustra.sim.labels import Labels
+from lustra.sim.labels import FUELS, Labels
 from lustra.sim.unreal import LEVEL_VISIBILITY_M
 from lustra.world.terrain import flat, load_izmir
 from tests.test_unreal_sim import sim, start_unreal  # noqa: F401
@@ -79,6 +80,7 @@ def test_records_and_goes_on(sim, tmp_path, monkeypatch):  # noqa: F811
     for layer in ("flames", "smoke", "burnt", "dry", "fuel"):
         assert cv2.imread(f"{out}/labels/{layer}/val/000003.png", cv2.IMREAD_UNCHANGED).shape == (320, 320)
     assert draw_preview(out)
+    assert len(FUEL_BGR) == len(FUELS)
     with pytest.raises(SystemExit):
         Recorder(sim, terrain, out, seed=1).prepare()
 

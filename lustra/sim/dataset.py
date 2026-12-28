@@ -37,7 +37,7 @@ from ..world.layout import FLAME_LINE_M
 from ..world.models import FLAME_MODELS
 from ..world.terrain import FOREST, GRASS, ORIGIN_LAT, SHRUB, Terrain, load_izmir
 from . import SimulatorError, StereoCameraConfig, UnrealSim
-from .check import looks_like_flame
+from .check import FUEL_BGR, looks_like_flame
 from .labels import FUELS, Labeller, Labels
 
 IGNORE = 255
@@ -274,10 +274,6 @@ class Recorder:
             raise OSError(f"Could not write {path}")
 
 
-# Blue, green, red
-_FUEL_BGR = np.array([(60, 60, 60), (90, 220, 230), (80, 160, 70), (35, 80, 35), (45, 75, 125), (160, 175, 200)], np.uint8)
-
-
 def draw_preview(output_dir: str, count: int = 12) -> Optional[str]:
     """The first pictures with their labels below: fuel; dry orange, burnt blue; flames pink, smoke white. Left-out pixels are black."""
     columns = []
@@ -289,7 +285,7 @@ def draw_preview(output_dir: str, count: int = 12) -> Optional[str]:
         flames, smoke, burnt, dry, fuel = (
             cv2.imread(os.path.join(output_dir, "labels", layer, name + ".png"), cv2.IMREAD_GRAYSCALE)
             for layer in ("flames", "smoke", "burnt", "dry", "fuel"))
-        kinds, ground, fire = _FUEL_BGR[np.where(fuel == IGNORE, 0, fuel)], picture // 2, picture // 2
+        kinds, ground, fire = FUEL_BGR[np.where(fuel == IGNORE, 0, fuel)], picture // 2, picture // 2
         kinds[fuel == IGNORE] = 0
         ground[dry == 1], ground[burnt == 1], ground[burnt == IGNORE] = (0, 140, 255), (200, 60, 0), 0
         fire[smoke == 1], fire[flames == 1] = 255, (255, 0, 255)

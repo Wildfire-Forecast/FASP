@@ -100,8 +100,8 @@ class ScorchBlock:
 
     position: Tuple[float, float, float]
     yaw_rad: float = 0.0
-    # Along its x axis (east before it is turned), and across. Blocks overlap a little, or their faded edges would show as a grid.
-    size_m: Tuple[float, float] = (1.1 * SCORCH_BLOCK_M, 1.1 * SCORCH_BLOCK_M)
+    # Along its x axis (east before it is turned), and across.
+    size_m: Tuple[float, float] = (SCORCH_BLOCK_M, SCORCH_BLOCK_M)
 
 
 @dataclass(frozen=True)

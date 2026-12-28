@@ -329,7 +329,7 @@ for (int i = 0; i < 2; i++) {
 return lerp(float3(0.012, 0.011, 0.010), float3(0.075, 0.072, 0.068), smoothstep(0.5, 0.95, ash));
 """, At=m.node(unreal.MaterialExpressionWorldPosition))
     m.code("MP_ROUGHNESS", 1, FLAT, Value=m.node(unreal.MaterialExpressionConstant, r=1.0))
-    m.code("MP_OPACITY", 1, "float2 edge = smoothstep(0, 0.2, 0.5 - abs(UV - 0.5)); return 0.97 * edge.x * edge.y;", UV=m.uv(0))
+    m.code("MP_OPACITY", 1, "float2 edge = smoothstep(0, 0.12, 0.5 - abs(UV - 0.5)); return edge.x * edge.y;", UV=m.uv(0))
     material = m.finish()
 
     factory = unreal.BlueprintFactory()
@@ -344,7 +344,7 @@ return lerp(float3(0.012, 0.011, 0.010), float3(0.075, 0.072, 0.068), smoothstep
     if not isinstance(decal, unreal.DecalComponent):
         raise RuntimeError(f"Could not add a decal to BP_LustraScorch: {reason}")
     decal.set_editor_property("decal_material", material)
-    # 16 m blocks. At this size two fading edges together are as black as the middle, so no lines show. Decals look along their x axis, so point that down.
+    # 16 m blocks. The fully black middle is 76 % of these 22 m, so it covers a whole block and no lines show. Decals look along their x axis, so point that down.
     decal.set_editor_property("decal_size", unreal.Vector(3000, 1100, 1100))
     decal.set_editor_property("relative_rotation", unreal.Rotator(roll=0, pitch=-90, yaw=0))
     unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)

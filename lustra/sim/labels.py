@@ -158,5 +158,5 @@ def scorch(blocks: Iterable[ScorchBlock], points: np.ndarray) -> np.ndarray:
         cos, sin = math.cos(block.yaw_rad), math.sin(block.yaw_rad)
         t = np.clip((1 - np.abs([dx * cos + dy * sin, dy * cos - dx * sin]) / half[:, None]) / (2 * SCORCH_FADE), 0, 1)
         edge = t * t * (3 - 2 * t)
-        clear[near] *= 1 - 0.97 * edge[0] * edge[1]
+        clear[near] *= 1 - edge[0] * edge[1]
     return 1 - clear

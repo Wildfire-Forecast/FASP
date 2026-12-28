@@ -16,12 +16,14 @@ from tests.test_unreal_sim import sim, start_unreal  # noqa: F401
 
 def test_scenes_repeat_and_stay_in_their_area():
     terrain = load_izmir()
-    for number in (0, 1, 2):
+    for number in (0, 1, 4):
         spec = make_scene(number, terrain, seed=4)
         assert in_area(spec.split, *spec.focus_xy)
         assert spec.scene.flames
-    assert spec == make_scene(2, terrain, seed=4)
+    assert spec == make_scene(4, terrain, seed=4)
     assert not make_scene(3, terrain, seed=4).scene.flames
+    houses = make_scene(2, terrain, seed=4)
+    assert not houses.scene.flames and terrain.settlement.on_building(*np.array([houses.focus_xy]).T, 5.0).all()
 
 
 def test_areas_do_not_touch():

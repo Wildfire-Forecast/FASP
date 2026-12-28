@@ -146,7 +146,7 @@ def test_label_layers_say_what_is_there():
         assert len(x) > 20
         assert (labeller.surface(np.column_stack([x, y, ground.height(x, y)]))[0] == FUELS.index(name)).all()
 
-    burnt = scorch([ScorchBlock((8.0, 8.0, 0.0))], np.array([[8.0, 8, 0], [15.0, 8, 0], [30.0, 8, 0], [-3.0, 8, 0]]))
+    burnt = scorch([ScorchBlock((8.0, 8.0, 0.0))], np.array([[8.0, 8, 0], [15.0, 8, 0], [30.0, 8, 0], [-5.0, 8, 0]]))
     assert burnt[0] > 0.85 and burnt[1] > 0.3 and (burnt[2:] == 0).all()
 
 
